@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Android TV Remote Plus",
+        "description": "Enter the IP address or hostname and port shown in the Android TV Remote Plus app on your TV.",
+        "data": {
+          "host": "Host",
+          "port": "Port"
+        }
+      },
+      "pair": {
+        "title": "Pair with {name}",
+        "description": "Enter the 6-digit pairing code shown on the TV (TLS SHA-256: {fingerprint}...).",
+        "data": {
+          "code": "Pairing code"
+        }
+      },
+      "link": {
+        "title": "Link Android TV Remote",
+        "description": "Select the native Android TV Remote media player and remote entities for this TV.",
+        "data": {
+          "remote_media_player": "Android TV Remote media player",
+          "remote_entity": "Android TV Remote entity"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the TV app.",
+      "invalid_auth": "Invalid pairing code."
+    },
+    "abort": {
+      "already_configured": "This TV is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Linked Android TV Remote entities",
+        "data": {
+          "remote_media_player": "Android TV Remote media player",
+          "remote_entity": "Android TV Remote entity"
+        }
+      }
+    }
+  },
+  "issues": {
+    "bridge_disconnected": {
+      "title": "{name} bridge disconnected",
+      "description": "{name} is on, but the Android TV Remote Plus app at {host}:{port} did not reconnect. Verify that Notification Access is enabled and the app is allowed to auto-launch in your TV's background or power settings."
+    }
+  }
+}

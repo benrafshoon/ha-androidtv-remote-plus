@@ -1,0 +1,16 @@
+{
+  "domain": "androidtv_remote_plus",
+  "name": "Android TV Remote Plus",
+  "codeowners": ["@benrafshoon"],
+  "config_flow": true,
+  "documentation": "https://github.com/benrafshoon/ha-androidtv-remote-plus",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/benrafshoon/ha-androidtv-remote-plus/issues",
+  "requirements": [],
+  "version": "1.0.0",
+  "zeroconf": [
+    {
+      "type": "_atvremoteplus._tcp.local."
+    }
+  ]
+}

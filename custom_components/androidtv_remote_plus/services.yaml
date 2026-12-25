@@ -1,0 +1,15 @@
+fast_forward:
+  name: Fast forward
+  description: Send a fast-forward command to the Android TV media session (or linked remote).
+  target:
+    entity:
+      integration: androidtv_remote_plus
+      domain: media_player
+
+rewind:
+  name: Rewind
+  description: Send a rewind command to the Android TV media session (or linked remote).
+  target:
+    entity:
+      integration: androidtv_remote_plus
+      domain: media_player

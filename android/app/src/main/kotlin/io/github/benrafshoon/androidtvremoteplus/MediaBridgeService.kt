@@ -1,0 +1,526 @@
+package io.github.benrafshoon.androidtvremoteplus
+
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.time.Instant
+import kotlin.math.roundToInt
+
+class MediaBridgeService : NotificationListenerService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var config: BridgeConfig
+    private lateinit var tlsManager: TlsManager
+    private lateinit var mdnsAdvertiser: MdnsAdvertiser
+    private lateinit var audioManager: AudioManager
+    private var server: BridgeServer? = null
+    private var sessionManager: MediaSessionManager? = null
+    private var activeController: MediaController? = null
+    private var artworkJob: Job? = null
+    private var lastArtworkKey: String? = null
+    private var isDreaming: Boolean = false
+
+    @Volatile
+    private var currentSnapshot: BridgeSnapshot = BridgeSnapshot()
+
+    @Volatile
+    private var currentArtworkBytes: ByteArray = ByteArray(0)
+
+    private val sessionsListener =
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            updateActiveController(controllers.orEmpty())
+        }
+
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) = refreshState()
+        override fun onMetadataChanged(metadata: MediaMetadata?) = refreshState()
+        override fun onSessionDestroyed() = refreshActiveSessions()
+    }
+
+    private val systemReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_DREAMING_STARTED -> isDreaming = true
+                Intent.ACTION_DREAMING_STOPPED -> isDreaming = false
+            }
+            refreshState()
+        }
+    }
+
+    private val watchNextObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = refreshState()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        config = BridgeConfig(this)
+        tlsManager = TlsManager()
+        mdnsAdvertiser = MdnsAdvertiser(this)
+        audioManager = getSystemService(AudioManager::class.java)
+        sessionManager = getSystemService(MediaSessionManager::class.java)
+
+        val bridgeServer = BridgeServer(
+            sslContext = tlsManager.sslContext,
+            fingerprint = tlsManager.fingerprint,
+            config = config,
+            deviceNameProvider = ::resolveDeviceName,
+            snapshotProvider = { currentSnapshot },
+            artworkProvider = { currentArtworkBytes },
+            appsProvider = ::queryLaunchableApps,
+            onCommand = ::handleCommand,
+            onPairedChanged = ::advertiseMdns
+        )
+        bridgeServer.start()
+        server = bridgeServer
+        advertiseMdns()
+
+        val systemFilter = IntentFilter().apply {
+            addAction("android.media.VOLUME_CHANGED_ACTION")
+            addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
+            addAction(Intent.ACTION_DREAMING_STARTED)
+            addAction(Intent.ACTION_DREAMING_STOPPED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(systemReceiver, systemFilter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(systemReceiver, systemFilter)
+        }
+
+        try {
+            contentResolver.registerContentObserver(
+                WatchNextResolver.WATCH_NEXT_URI,
+                true,
+                watchNextObserver
+            )
+        } catch (_: Exception) {
+        }
+
+        activeInstance = this
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        val component = ComponentName(this, MediaBridgeService::class.java)
+        try {
+            sessionManager?.addOnActiveSessionsChangedListener(sessionsListener, component)
+            refreshActiveSessions()
+        } catch (_: SecurityException) {
+        }
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        try {
+            sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+        } catch (_: Exception) {
+        }
+        detachController()
+        requestRebind(ComponentName(this, MediaBridgeService::class.java))
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        try {
+            sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+        } catch (_: Exception) {
+        }
+        try {
+            unregisterReceiver(systemReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            contentResolver.unregisterContentObserver(watchNextObserver)
+        } catch (_: Exception) {
+        }
+        detachController()
+        mdnsAdvertiser.stop()
+        server?.stop()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    fun getStatusSummary(): ServiceStatus = ServiceStatus(
+        port = server?.boundPort ?: -1,
+        fingerprint = tlsManager.fingerprint,
+        pairingCode = config.pairingCode,
+        isPaired = config.isPaired,
+        connectedClients = server?.connectedClientCount ?: 0
+    )
+
+    fun resetPairing(): String {
+        val code = config.resetPairing()
+        advertiseMdns()
+        return code
+    }
+
+    private fun advertiseMdns() {
+        val port = server?.boundPort ?: return
+        if (port <= 0) return
+        mdnsAdvertiser.start(
+            port = port,
+            deviceId = config.deviceId,
+            deviceName = resolveDeviceName(),
+            fingerprint = tlsManager.fingerprint,
+            paired = config.isPaired
+        )
+    }
+
+    private fun refreshActiveSessions() {
+        val component = ComponentName(this, MediaBridgeService::class.java)
+        val controllers = try {
+            sessionManager?.getActiveSessions(component).orEmpty()
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        updateActiveController(controllers)
+    }
+
+    private fun updateActiveController(controllers: List<MediaController>) {
+        val chosen = controllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        } ?: controllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PAUSED
+        } ?: controllers.firstOrNull()
+
+        if (chosen?.sessionToken != activeController?.sessionToken) {
+            detachController()
+            activeController = chosen
+            chosen?.registerCallback(controllerCallback)
+        }
+        refreshState()
+    }
+
+    private fun detachController() {
+        try {
+            activeController?.unregisterCallback(controllerCallback)
+        } catch (_: Exception) {
+        }
+        activeController = null
+    }
+
+    private fun refreshState() {
+        val controller = activeController
+        val volume = readVolumeState()
+
+        if (controller == null) {
+            lastArtworkKey = null
+            currentArtworkBytes = ByteArray(0)
+            publishSnapshot(
+                BridgeSnapshot(
+                    state = PlaybackStatus.IDLE,
+                    dreaming = isDreaming,
+                    volume = volume
+                )
+            )
+            return
+        }
+
+        val packageName = controller.packageName.orEmpty()
+        val appName = resolveAppName(packageName)
+        val pb = controller.playbackState
+        val status = pb?.let { PlaybackMath.mapPlaybackState(it.state) }
+            ?: currentSnapshot.state
+        val metadata = controller.metadata
+
+        val rawTitle = extractTitle(metadata)
+        val artist = extractArtist(metadata)
+        val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
+        val positionMs = pb?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN && it >= 0L }
+        val positionUpdatedAt = if (positionMs != null) Instant.now().toString() else null
+
+        val watchNextRows = WatchNextResolver.queryForPackage(contentResolver, packageName)
+        val matchedRow = WatchNextResolver.matchRow(watchNextRows, rawTitle, durationMs)
+
+        val title = rawTitle ?: matchedRow?.episodeTitle ?: matchedRow?.title
+        val seriesTitle = metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+            ?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
+            ?: matchedRow?.title?.takeIf {
+                !it.equals(title, ignoreCase = true) &&
+                    !title.orEmpty().contains(it, ignoreCase = true)
+            }
+
+        val upNext = watchNextRows
+            .filter { it !== matchedRow }
+            .take(5)
+            .map {
+                UpNextItem(
+                    title = it.title,
+                    episodeTitle = it.episodeTitle,
+                    season = it.season,
+                    episode = it.episode,
+                    intentUri = it.intentUri
+                )
+            }
+
+        val artSource = ArtworkResolver.selectSource(metadata, matchedRow?.posterUri, packageName)
+        val artKey = artworkCacheKey(artSource, packageName, title)
+        val preservedArtHash = when {
+            artSource == ArtworkResolver.Source.None -> null
+            packageName == currentSnapshot.appId -> currentSnapshot.nowPlaying.artHash
+            else -> null
+        }
+        val snapshot = BridgeSnapshot(
+            state = status,
+            appId = packageName.takeIf { it.isNotEmpty() },
+            appName = appName.takeIf { it.isNotEmpty() },
+            dreaming = isDreaming,
+            nowPlaying = NowPlaying(
+                title = title,
+                artist = artist,
+                seriesTitle = seriesTitle,
+                season = matchedRow?.season,
+                episode = matchedRow?.episode,
+                durationMs = durationMs,
+                positionMs = positionMs,
+                positionUpdatedAt = positionUpdatedAt,
+                playbackSpeed = pb?.playbackSpeed ?: 1.0f,
+                supportedActions = pb?.actions ?: 0L,
+                artHash = preservedArtHash
+            ),
+            volume = volume,
+            upNext = upNext
+        )
+        publishSnapshot(snapshot)
+
+        if (artKey != lastArtworkKey) {
+            lastArtworkKey = artKey
+            artworkJob?.cancel()
+            artworkJob = scope.launch {
+                val resolved = ArtworkResolver.resolve(this@MediaBridgeService, artSource)
+                currentArtworkBytes = resolved.pngBytes
+                val updated = currentSnapshot.copy(
+                    nowPlaying = currentSnapshot.nowPlaying.copy(artHash = resolved.hash)
+                )
+                publishSnapshot(updated)
+            }
+        }
+    }
+
+    private fun publishSnapshot(snapshot: BridgeSnapshot) {
+        if (snapshot == currentSnapshot) return
+        currentSnapshot = snapshot
+        server?.broadcastState(snapshot)
+    }
+
+    private fun handleCommand(cmd: JSONObject): Boolean {
+        val action = cmd.optString("action", "")
+        val controls = activeController?.transportControls
+
+        return when (action) {
+            "play" -> controls?.let { it.play(); true } ?: false
+            "pause" -> controls?.let { it.pause(); true } ?: false
+            "play_pause" -> controls?.let {
+                if (currentSnapshot.state == PlaybackStatus.PLAYING) it.pause() else it.play()
+                true
+            } ?: false
+            "stop" -> controls?.let { it.stop(); true } ?: false
+            "next" -> controls?.let { it.skipToNext(); true } ?: false
+            "previous" -> controls?.let { it.skipToPrevious(); true } ?: false
+            "fast_forward" -> controls?.let { it.fastForward(); true } ?: false
+            "rewind" -> controls?.let { it.rewind(); true } ?: false
+            "seek_to" -> {
+                val posMs = cmd.optLong("position_ms", -1L)
+                if (posMs < 0L || controls == null) false else {
+                    controls.seekTo(posMs)
+                    true
+                }
+            }
+            "seek_by" -> {
+                val deltaMs = cmd.optLong("delta_ms", 0L)
+                val pb = activeController?.playbackState
+                if (controls == null || pb == null || pb.position == PlaybackState.PLAYBACK_POSITION_UNKNOWN) {
+                    false
+                } else {
+                    val elapsed = SystemClock.elapsedRealtime() - pb.lastPositionUpdateTime
+                    val target = PlaybackMath.computeSeekTarget(
+                        basePositionMs = pb.position,
+                        elapsedMs = elapsed,
+                        playbackSpeed = pb.playbackSpeed,
+                        isPlaying = pb.state == PlaybackState.STATE_PLAYING,
+                        deltaMs = deltaMs,
+                        durationMs = currentSnapshot.nowPlaying.durationMs
+                    )
+                    controls.seekTo(target)
+                    true
+                }
+            }
+            "volume_set" -> {
+                val level = cmd.optDouble("level", -1.0)
+                if (level !in 0.0..1.0) false else {
+                    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    val target = (level * maxVol).roundToInt().coerceIn(0, maxVol)
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                    refreshState()
+                    true
+                }
+            }
+            "volume_up" -> {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                refreshState()
+                true
+            }
+            "volume_down" -> {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                refreshState()
+                true
+            }
+            "volume_mute" -> {
+                val direction = when {
+                    !cmd.has("muted") -> AudioManager.ADJUST_TOGGLE_MUTE
+                    cmd.optBoolean("muted") -> AudioManager.ADJUST_MUTE
+                    else -> AudioManager.ADJUST_UNMUTE
+                }
+                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
+                refreshState()
+                true
+            }
+            "start_screensaver" -> launchComponent("com.android.systemui", "com.android.systemui.Somnambulator")
+            "launch_app" -> launchPackage(cmd.optString("package", ""))
+            "launch_activity" -> launchComponent(cmd.optString("package", ""), cmd.optString("class", ""))
+            "launch_intent_uri" -> launchIntentUri(cmd.optString("intent_uri", ""))
+            else -> false
+        }
+    }
+
+    private fun launchPackage(packageName: String): Boolean {
+        if (packageName.isEmpty()) return false
+        val intent = packageManager.getLeanbackLaunchIntentForPackage(packageName)
+            ?: packageManager.getLaunchIntentForPackage(packageName)
+            ?: return false
+        return startActivityIntent(intent)
+    }
+
+    private fun launchComponent(packageName: String, className: String): Boolean {
+        if (packageName.isEmpty() || className.isEmpty()) return false
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            component = ComponentName(packageName, className)
+        }
+        return startActivityIntent(intent)
+    }
+
+    private fun launchIntentUri(uriString: String): Boolean {
+        if (uriString.isEmpty()) return false
+        return try {
+            startActivityIntent(Intent.parseUri(uriString, Intent.URI_INTENT_SCHEME))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startActivityIntent(intent: Intent): Boolean {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readVolumeState(): VolumeState {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val level = if (maxVol > 0) curVol.toFloat() / maxVol else 0f
+        val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        return VolumeState(level = level, muted = muted)
+    }
+
+    private fun resolveDeviceName(): String {
+        val globalName = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+        return globalName?.takeIf { it.isNotBlank() } ?: Build.MODEL
+    }
+
+    private fun resolveAppName(packageName: String): String {
+        if (packageName.isEmpty()) return ""
+        return try {
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(packageName, 0)
+            }
+            packageManager.getApplicationLabel(appInfo).toString()
+        } catch (_: PackageManager.NameNotFoundException) {
+            packageName
+        }
+    }
+
+    private fun queryLaunchableApps(): List<AppEntry> {
+        val seen = linkedMapOf<String, String>()
+        for (category in listOf(Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER)) {
+            val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(category)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(queryIntent, 0)
+            }
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == packageName || pkg in seen) continue
+                val label = info.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                seen[pkg] = label
+            }
+        }
+        return seen.entries
+            .map { AppEntry(it.key, it.value) }
+            .sortedBy { it.name.lowercase() }
+    }
+
+    private fun extractTitle(metadata: MediaMetadata?): String? {
+        if (metadata == null) return null
+        return metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun extractArtist(metadata: MediaMetadata?): String? =
+        metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+
+    private fun artworkCacheKey(
+        source: ArtworkResolver.Source,
+        packageName: String,
+        title: String?
+    ): String = when (source) {
+        ArtworkResolver.Source.None -> "none"
+        is ArtworkResolver.Source.UriSource -> "uri:${source.uri}"
+        is ArtworkResolver.Source.AppIcon -> "icon:${source.packageName}"
+        is ArtworkResolver.Source.EmbeddedBitmap ->
+            "bmp:$packageName\u0000${title.orEmpty()}\u0000${source.bitmap.width}x${source.bitmap.height}"
+    }
+
+    data class ServiceStatus(
+        val port: Int,
+        val fingerprint: String,
+        val pairingCode: String,
+        val isPaired: Boolean,
+        val connectedClients: Int
+    )
+
+    companion object {
+        @Volatile
+        var activeInstance: MediaBridgeService? = null
+            private set
+    }
+}
