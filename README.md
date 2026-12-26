@@ -5,7 +5,7 @@ Local push media state, metadata, artwork, volume, seeking, and screensaver cont
 ## Components
 
 - **`android/`** — Lightweight Android TV companion app (`io.github.benrafshoon.androidtvremoteplus`), hidden from the Leanback launcher (opened via **Settings → Apps** or `am start`). Runs a local pinned-TLS HTTPS + WebSocket server (`port 8099`) advertised over mDNS (`_atvremoteplus._tcp.`).
-- **`custom_components/androidtv_remote_plus/`** — HACS-compatible Home Assistant integration exposing:
+- **`custom_components/androidtv_remote_plus/`** — Home Assistant custom integration exposing:
   - A unified `media_player` entity (push `playing`/`paused`/`idle`/`off`, `app_name`, `media_title`, `media_artist`, Watch Next series/season/episode/poster enrichment, `PackageManager` app-icon PNG fallback, `media_duration`, `media_position`, `media_position_updated_at`, `volume_level`, `is_volume_muted`, `media_seek`, `fast_forward`/`rewind` services, and automatic `source_list`).
   - A pass-through `remote` entity forwarding D-pad/power commands to `androidtv_remote` with friendly `activity_list` (`Home`, `Screensaver`, and installed apps) and `remote.turn_on(activity="Screensaver")` to launch Android TV Ambient Mode (`com.android.systemui/.Somnambulator`) without ADB.
 
@@ -16,9 +16,9 @@ Local push media state, metadata, artwork, volume, seeking, and screensaver cont
 - **`READ_TV_LISTINGS`** — Read Android TV's local *Watch Next* rows for series/episode/poster enrichment.
 - **`SYSTEM_ALERT_WINDOW`** — Launch Ambient Mode (`Somnambulator`) and activities from the background on Android 10+.
 
-Grant over ADB after sideloading:
+Download `androidtv-remote-plus-<version>.apk` from [GitHub Releases](https://github.com/benrafshoon/ha-androidtv-remote-plus/releases), then sideload and grant permissions over ADB:
 ```bash
-adb install -r app-release.apk
+adb install -r androidtv-remote-plus-<version>.apk
 adb shell cmd notification allow_listener io.github.benrafshoon.androidtvremoteplus/io.github.benrafshoon.androidtvremoteplus.MediaBridgeService
 adb shell pm grant io.github.benrafshoon.androidtvremoteplus android.permission.READ_TV_LISTINGS
 adb shell appops set io.github.benrafshoon.androidtvremoteplus SYSTEM_ALERT_WINDOW allow
@@ -28,11 +28,17 @@ adb shell am start -n io.github.benrafshoon.androidtvremoteplus/.SettingsActivit
 
 On OEM TVs with aggressive standby killers (for example, Hisense Google TV / Android TV), also allow **Android TV Remote Plus** in the TV's auto-launch settings (**Device Assistant → App Manager → Launch Management / Self-launched applications**) and reboot the TV once so the whitelist takes effect.
 
-## Home Assistant Installation (HACS)
+## Home Assistant Installation
 
-1. Add `https://github.com/benrafshoon/ha-androidtv-remote-plus` as a **Custom Repository** (category: **Integration**) in HACS and install.
+1. Open **Settings → Marketplace**, add `https://github.com/benrafshoon/ha-androidtv-remote-plus` as a **Custom Repository** (category: **Integration**), and install.
 2. Restart Home Assistant.
 3. Add **Android TV Remote Plus** via **Settings → Devices & Services** (or accept mDNS discovery), enter the 6-digit pairing code shown on the TV, and link your existing `androidtv_remote` remote entity.
+
+## Building & Releasing
+
+- **Local signed builds:** Place `KEYSTORE_FILE`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` in gitignored `android/keystore.properties` (or export them as environment variables) and run `./gradlew test assembleRelease` in `android/`.
+- **Reproducible APKs:** `android/app/build.gradle.kts` disables AGP's encrypted `dependenciesInfo` block (`includeInApk = false`, `includeInBundle = false`), so clean local and CI builds signed with the same RSA keystore produce byte-for-byte identical APKs.
+- **GitHub Actions CI & Releases:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `pytest` and `./gradlew test assembleRelease` on pushes and PRs to `main` (using repository secrets `SIGNING_KEYSTORE_BASE64`, `SIGNING_KEYSTORE_PASSWORD`, `SIGNING_KEY_ALIAS`, and `SIGNING_KEY_PASSWORD`). Pushing a `v*` tag automatically publishes or updates the GitHub Release with the signed `androidtv-remote-plus-<version>.apk`.
 
 ## Technical Notes & Platform Findings
 
