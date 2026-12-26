@@ -3,10 +3,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 .DS_Store
-android/local.properties
-android/.gradle/
-android/.kotlin/
-android/app/build/
-android/build/
 *.keystore
 *.jks

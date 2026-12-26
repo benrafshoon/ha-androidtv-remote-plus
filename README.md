@@ -42,6 +42,8 @@ On OEM TVs with aggressive standby killers (for example, Hisense Google TV / And
 
 ### Metadata & Artwork Pipeline
 - **Layered metadata:** Active `MediaSession` fields are enriched from Android TV's local *Watch Next* content provider (`READ_TV_LISTINGS`) for series/season/episode/poster metadata when apps omit them (such as Peacock). If neither `MediaMetadata` nor *Watch Next* supplies artwork, the bridge falls back to the app's launcher icon encoded as PNG.
+- **Google Cast session tracking:** `com.google.android.apps.mediashell` (`CastMediaSession`) deactivates its `MediaSession` (`active=false`) shortly after creation while continuing to update `PlaybackState` and `MediaMetadata`, causing `MediaSessionManager.getActiveSessions()` to omit it. `MediaBridgeService` supplements active sessions with `MediaController` instances built from `Notification.EXTRA_MEDIA_SESSION` tokens on active `Notification.MediaStyle` notifications (`cast_media_notification`).
+- **Non-launchable app names:** `/api/apps` returns only launchable apps for `source_list` and `activity_list`. For non-launchable system packages (such as `com.google.android.apps.mediashell` and `com.vt.tv.input`), the integration resolves labels from active `state.app`, on-demand `GET /api/app_name?package=<pkg>` lookups backed by `PackageManager.getApplicationLabel()`, and `KNOWN_APP_NAMES` defaults.
 - **Seek artwork stability:** `MediaMetadata.getBitmap()` allocates a new `Bitmap` instance on each playback position update. The TV app keys artwork resolution by source/dimensions/title and retains `art_hash` while resolving so clients (such as macOS Now Playing) do not flicker artwork during seeks.
 
 ### App Launching (`PackageManager` vs. `androidtv_remote`)

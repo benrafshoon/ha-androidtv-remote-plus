@@ -18,6 +18,7 @@ from .const import (
     ACTIVITY_HOME,
     DEFAULT_SCREENSAVER_PACKAGES,
     DOMAIN,
+    KNOWN_APP_NAMES,
     LAUNCHER_PACKAGES,
 )
 
@@ -86,6 +87,24 @@ class BridgeCoordinator:
 
     def native_remote_state(self) -> Any:
         return self.hass.states.get(self.remote_entity)
+
+    @property
+    def native_activity_package(self) -> str | None:
+        st = self.native_remote_state()
+        if st is None or st.state != STATE_ON:
+            return None
+        attrs = getattr(st, "attributes", None) or {}
+        pkg = attrs.get("current_activity")
+        return pkg if isinstance(pkg, str) and pkg else None
+
+    def _ensure_native_app_name(self) -> None:
+        pkg = self.native_activity_package
+        if (
+            pkg
+            and pkg not in LAUNCHER_PACKAGES
+            and pkg not in DEFAULT_SCREENSAVER_PACKAGES
+        ):
+            self.client.ensure_app_name(pkg)
 
     @property
     def is_paired_power_off(self) -> bool:
@@ -161,11 +180,13 @@ class BridgeCoordinator:
     @callback
     def _handle_bridge_update(self) -> None:
         self._sync_disconnect_monitor()
+        self._ensure_native_app_name()
         self._notify()
 
     @callback
     def _handle_remote_state_change(self, event: Event) -> None:
         self._sync_disconnect_monitor()
+        self._ensure_native_app_name()
         self._notify()
         new_state = event.data.get("new_state") if hasattr(event, "data") else None
         if (
@@ -197,12 +218,7 @@ class BridgeEntityMixin:
 
     @property
     def _native_activity_package(self) -> str | None:
-        st = self._coordinator.native_remote_state()
-        if st is None or st.state != STATE_ON:
-            return None
-        attrs = getattr(st, "attributes", None) or {}
-        pkg = attrs.get("current_activity")
-        return str(pkg) if isinstance(pkg, str) and pkg else None
+        return self._coordinator.native_activity_package
 
     @property
     def _is_screensaver_active(self) -> bool:
@@ -220,7 +236,12 @@ class BridgeEntityMixin:
                 return app["name"]
         if package_name in LAUNCHER_PACKAGES:
             return ACTIVITY_HOME
-        return package_name
+        bridge_app = self._client.state.get("app") or {}
+        if bridge_app.get("package") == package_name and bridge_app.get("name"):
+            return bridge_app["name"]
+        if package_name in self._client.app_names:
+            return self._client.app_names[package_name]
+        return KNOWN_APP_NAMES.get(package_name, package_name)
 
     def _resolve_name_to_package(self, name: str) -> str:
         for app in self._client.apps:

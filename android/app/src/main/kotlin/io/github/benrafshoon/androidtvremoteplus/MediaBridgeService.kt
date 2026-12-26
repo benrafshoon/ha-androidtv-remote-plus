@@ -1,5 +1,6 @@
 package io.github.benrafshoon.androidtvremoteplus
 
+import android.app.Notification
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -12,6 +13,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
@@ -19,6 +21,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,13 +60,13 @@ class MediaBridgeService : NotificationListenerService() {
 
     private val sessionsListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            updateActiveController(controllers.orEmpty())
+            updateActiveController(mergeNotificationControllers(controllers.orEmpty()))
         }
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = refreshState()
         override fun onMetadataChanged(metadata: MediaMetadata?) = refreshState()
-        override fun onSessionDestroyed() = refreshActiveSessions()
+        override fun onSessionDestroyed() = refreshActiveSessions(excludeToken = activeController?.sessionToken)
     }
 
     private val systemReceiver = object : BroadcastReceiver() {
@@ -105,6 +108,7 @@ class MediaBridgeService : NotificationListenerService() {
             snapshotProvider = { currentSnapshot },
             artworkProvider = { currentArtworkBytes },
             appsProvider = ::queryLaunchableApps,
+            appNameProvider = ::resolveInstalledAppName,
             onCommand = ::handleCommand,
             onPairedChanged = ::advertiseMdns
         )
@@ -157,6 +161,18 @@ class MediaBridgeService : NotificationListenerService() {
         requestRebind(ComponentName(this, MediaBridgeService::class.java))
     }
 
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (extractMediaSessionToken(sbn) != null) {
+            refreshActiveSessions()
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (extractMediaSessionToken(sbn) != null || sbn?.packageName == activeController?.packageName) {
+            refreshActiveSessions()
+        }
+    }
+
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
         try {
@@ -204,14 +220,61 @@ class MediaBridgeService : NotificationListenerService() {
         )
     }
 
-    private fun refreshActiveSessions() {
+    private fun refreshActiveSessions(excludeToken: MediaSession.Token? = null) {
         val component = ComponentName(this, MediaBridgeService::class.java)
         val controllers = try {
             sessionManager?.getActiveSessions(component).orEmpty()
         } catch (_: SecurityException) {
             emptyList()
         }
-        updateActiveController(controllers)
+        updateActiveController(mergeNotificationControllers(controllers, excludeToken))
+    }
+
+    private fun extractMediaSessionToken(sbn: StatusBarNotification?): MediaSession.Token? {
+        val extras = sbn?.notification?.extras ?: return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelable(Notification.EXTRA_MEDIA_SESSION)
+        }
+    }
+
+    private fun mergeNotificationControllers(
+        active: List<MediaController>,
+        excludeToken: MediaSession.Token? = null
+    ): List<MediaController> {
+        val merged = active.filter { it.sessionToken != excludeToken }.toMutableList()
+        val seenTokens = merged.map { it.sessionToken }.toMutableSet()
+        if (excludeToken != null) {
+            seenTokens.add(excludeToken)
+        }
+
+        // Some system players (notably Google Cast / com.google.android.apps.mediashell)
+        // call setActive(false) shortly after creating their MediaSession while continuing
+        // to update PlaybackState and MediaMetadata via an ongoing MediaStyle notification.
+        val notifications = try {
+            activeNotifications.orEmpty()
+        } catch (_: Exception) {
+            emptyArray()
+        }
+        for (sbn in notifications) {
+            val token = extractMediaSessionToken(sbn) ?: continue
+            if (!seenTokens.add(token)) continue
+            val controller = if (activeController?.sessionToken == token) {
+                activeController
+            } else {
+                try {
+                    MediaController(this, token)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (controller != null) {
+                merged.add(controller)
+            }
+        }
+        return merged
     }
 
     private fun updateActiveController(controllers: List<MediaController>) {
@@ -257,7 +320,7 @@ class MediaBridgeService : NotificationListenerService() {
         }
 
         val packageName = controller.packageName.orEmpty()
-        val appName = resolveAppName(packageName)
+        val appName = resolveInstalledAppName(packageName) ?: packageName.takeIf { it.isNotEmpty() }
         val pb = controller.playbackState
         val status = pb?.let { PlaybackMath.mapPlaybackState(it.state) }
             ?: currentSnapshot.state
@@ -310,7 +373,7 @@ class MediaBridgeService : NotificationListenerService() {
         val snapshot = BridgeSnapshot(
             state = status,
             appId = packageName.takeIf { it.isNotEmpty() },
-            appName = appName.takeIf { it.isNotEmpty() },
+            appName = appName,
             dreaming = isDreaming,
             nowPlaying = NowPlaying(
                 title = title,
@@ -504,8 +567,8 @@ class MediaBridgeService : NotificationListenerService() {
         return globalName?.takeIf { it.isNotBlank() } ?: Build.MODEL
     }
 
-    private fun resolveAppName(packageName: String): String {
-        if (packageName.isEmpty()) return ""
+    private fun resolveInstalledAppName(packageName: String): String? {
+        if (packageName.isEmpty()) return null
         return try {
             val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
@@ -513,9 +576,9 @@ class MediaBridgeService : NotificationListenerService() {
                 @Suppress("DEPRECATION")
                 packageManager.getApplicationInfo(packageName, 0)
             }
-            packageManager.getApplicationLabel(appInfo).toString()
+            packageManager.getApplicationLabel(appInfo).toString().takeIf { it.isNotBlank() }
         } catch (_: PackageManager.NameNotFoundException) {
-            packageName
+            null
         }
     }
 

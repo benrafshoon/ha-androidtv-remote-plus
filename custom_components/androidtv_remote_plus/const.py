@@ -28,6 +28,10 @@ LAUNCHER_PACKAGES = frozenset(
         "com.google.android.tvlauncher",
     }
 )
+KNOWN_APP_NAMES: dict[str, str] = {
+    "com.google.android.apps.mediashell": "Google Cast",
+    "com.vt.tv.input": "Inputs",
+}
 
 # Android PlaybackState.ACTION_SEEK_TO bitmask
 ANDROID_ACTION_SEEK_TO = 256

@@ -38,10 +38,12 @@ def _make_client(connected: bool = True, state: dict | None = None, apps: list |
         connected_event=ev,
         state=state or {},
         apps=apps or [],
+        app_names={},
         start=lambda: None,
         async_stop=AsyncMock(),
         add_listener=lambda cb: (lambda: None),
         trigger_reconnect=lambda: None,
+        ensure_app_name=lambda pkg: None,
         async_send_command=AsyncMock(return_value=True),
         async_fetch_artwork=AsyncMock(return_value=(b"PNG", "image/png")),
     )
@@ -443,5 +445,121 @@ def test_disconnect_grace_availability_and_repair_issue(monkeypatch):
         assert mp.available is True
         assert rem.available is True
         assert len(created) == 1
+
+    asyncio.run(_run())
+
+
+def test_non_launchable_app_name_resolution_for_cast_and_system_apps():
+    apps = [{"package": "com.netflix.ninja", "name": "Netflix"}]
+
+    # 1. Fallback to KNOWN_APP_NAMES before bridge resolution or when disconnected
+    client = _make_client(connected=True, state={"state": "idle"}, apps=apps)
+    hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.google.android.apps.mediashell"},
+            )
+        }
+    )
+    coord = _make_coordinator(hass, client)
+    mp = AndroidTVRemotePlusMediaPlayer(coord)
+    rem = AndroidTVRemotePlusRemote(coord)
+
+    assert mp.app_id == "com.google.android.apps.mediashell"
+    assert mp.app_name == "Google Cast"
+    assert mp.source == "Google Cast"
+    assert rem.current_activity == "Google Cast"
+
+    # 2. Bridge active MediaSession name overrides fallback for both media_player and remote
+    client.state = {
+        "state": "playing",
+        "app": {"package": "com.google.android.apps.mediashell", "name": "Chromecast built-in"},
+        "now_playing": {"title": "The Boy Who Lived"},
+    }
+    assert mp.state == MediaPlayerState.PLAYING
+    assert mp.app_name == "Chromecast built-in"
+    assert rem.current_activity == "Chromecast built-in"
+
+    # 3. Cached /api/app_name lookup resolves other non-launchable system apps
+    client.state = {"state": "idle"}
+    client.app_names = {"com.example.systemapp": "System App"}
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.example.systemapp"},
+            )
+        }
+    )
+    assert mp.app_name == "System App"
+    assert rem.current_activity == "System App"
+
+
+def test_client_ensure_app_name_fetches_caches_and_deduplicates():
+    from custom_components.androidtv_remote_plus.client import BridgeClient
+
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: dict[str, Any]) -> None:
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self) -> None:
+            if self.status >= 400:
+                raise RuntimeError(f"HTTP {self.status}")
+
+        async def json(self) -> dict[str, Any]:
+            return self._body
+
+    class _FakeSession:
+        def get(self, url: str, **kwargs: Any) -> _FakeResp:
+            calls.append(url)
+            if "com.vt.tv.input" in url:
+                return _FakeResp(200, {"package": "com.vt.tv.input", "name": "Inputs"})
+            return _FakeResp(404, {"error": "not_found"})
+
+    async def _run():
+        client = BridgeClient(
+            session=_FakeSession(),
+            host="192.168.1.95",
+            port=8099,
+            token="tok",
+            fingerprint="00" * 32,
+            device_id="tv-1",
+            device_name="Living Room TV",
+        )
+        client.connected = True
+        notified: list[int] = []
+        client.add_listener(lambda: notified.append(1))
+
+        # Trigger duplicate lookups while in-flight -> single HTTP call
+        client.ensure_app_name("com.vt.tv.input")
+        client.ensure_app_name("com.vt.tv.input")
+        await asyncio.gather(*tuple(client._pending_app_name_tasks.values()))
+
+        assert client.app_names["com.vt.tv.input"] == "Inputs"
+        assert len(calls) == 1
+        assert len(notified) == 1
+
+        # Subsequent call hits cache -> no HTTP call
+        client.ensure_app_name("com.vt.tv.input")
+        assert len(calls) == 1
+
+        # 404 package is recorded as unresolved -> no repeated HTTP calls
+        client.ensure_app_name("com.example.missing")
+        await asyncio.gather(*tuple(client._pending_app_name_tasks.values()))
+        assert len(calls) == 2
+        assert len(notified) == 1
+
+        client.ensure_app_name("com.example.missing")
+        assert len(calls) == 2
 
     asyncio.run(_run())

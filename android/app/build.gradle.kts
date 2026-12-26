@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -10,18 +12,28 @@ android {
         applicationId = "io.github.benrafshoon.androidtvremoteplus"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
     }
 
-    val releaseKeystorePath = System.getenv("KEYSTORE_FILE")
-    if (!releaseKeystorePath.isNullOrEmpty()) {
+    val keystoreProps = Properties().apply {
+        val propsFile = rootProject.file("keystore.properties")
+        if (propsFile.isFile) {
+            propsFile.bufferedReader().use(::load)
+        }
+    }
+    fun signingValue(key: String): String? =
+        System.getenv(key)?.takeIf { it.isNotEmpty() }
+            ?: keystoreProps.getProperty(key)?.takeIf { it.isNotEmpty() }
+
+    val releaseKeystorePath = signingValue("KEYSTORE_FILE")
+    if (releaseKeystorePath != null) {
         signingConfigs {
             create("release") {
                 storeFile = file(releaseKeystorePath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+                storePassword = signingValue("KEYSTORE_PASSWORD")
+                keyAlias = signingValue("KEY_ALIAS")
+                keyPassword = signingValue("KEY_PASSWORD")
             }
         }
     }

@@ -26,6 +26,7 @@ class BridgeServer(
     private val snapshotProvider: () -> BridgeSnapshot,
     private val artworkProvider: () -> ByteArray,
     private val appsProvider: () -> List<AppEntry>,
+    private val appNameProvider: (String) -> String?,
     private val onCommand: (JSONObject) -> Boolean,
     private val onPairedChanged: () -> Unit
 ) {
@@ -195,6 +196,20 @@ class BridgeServer(
                     }
                 }
                 writeJsonResponse(output, 200, "OK", arr.toString())
+            }
+
+            request.method == "GET" && request.path == "/api/app_name" -> {
+                val pkg = request.queryParams["package"].orEmpty()
+                val name = if (pkg.isNotEmpty()) appNameProvider(pkg) else null
+                if (name == null) {
+                    writeJsonResponse(output, 404, "Not Found", """{"error":"not_found"}""")
+                } else {
+                    val body = JSONObject().apply {
+                        put("package", pkg)
+                        put("name", name)
+                    }
+                    writeJsonResponse(output, 200, "OK", body.toString())
+                }
             }
 
             request.method == "GET" && request.path == "/api/art" -> {

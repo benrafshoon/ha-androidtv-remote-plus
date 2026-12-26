@@ -8,6 +8,7 @@ import hashlib
 import logging
 import ssl
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -113,12 +114,15 @@ class BridgeClient:
 
         self.state: dict[str, Any] = {}
         self.apps: list[dict[str, str]] = []
+        self.app_names: dict[str, str] = {}
         self.connected: bool = False
         self.connected_event = asyncio.Event()
 
         self._listeners: set[Callable[[], None]] = set()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[None] | None = None
+        self._unresolved_app_names: set[str] = set()
+        self._pending_app_name_tasks: dict[str, asyncio.Task[None]] = {}
         self._wake_event = asyncio.Event()
         self._stopped = False
 
@@ -158,6 +162,9 @@ class BridgeClient:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        for task in tuple(self._pending_app_name_tasks.values()):
+            task.cancel()
+        self._pending_app_name_tasks.clear()
         self.connected = False
         self.connected_event.clear()
 
@@ -202,6 +209,7 @@ class BridgeClient:
         ) as ws:
             self._ws = ws
             self.connected = True
+            self._unresolved_app_names.clear()
             await self._async_refresh_apps()
             self.connected_event.set()
             self._notify()
@@ -209,6 +217,12 @@ class BridgeClient:
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
                         self.state = msg.json()
+                        app = self.state.get("app") or {}
+                        pkg = app.get("package")
+                        name = app.get("name")
+                        if isinstance(pkg, str) and pkg and isinstance(name, str) and name and name != pkg:
+                            self.app_names[pkg] = name
+                            self._unresolved_app_names.discard(pkg)
                         self._notify()
                     elif msg.type in (
                         aiohttp.WSMsgType.CLOSE,
@@ -231,6 +245,48 @@ class BridgeClient:
                 self.apps = await resp.json()
         except Exception as err:
             _LOGGER.debug("Failed fetching installed apps: %s", err)
+
+    def ensure_app_name(self, package_name: str) -> None:
+        """Schedule a one-shot background label lookup for an unknown package."""
+        if (
+            not package_name
+            or not self.connected
+            or package_name in self.app_names
+            or package_name in self._unresolved_app_names
+            or package_name in self._pending_app_name_tasks
+            or any(app.get("package") == package_name for app in self.apps)
+        ):
+            return
+
+        async def _lookup() -> None:
+            url = (
+                f"https://{self.host}:{self.port}"
+                f"/api/app_name?package={quote(package_name, safe='')}"
+            )
+            try:
+                async with self._session.get(
+                    url,
+                    headers=self._auth_headers,
+                    ssl=self._ssl_param,
+                    timeout=REQUEST_TIMEOUT,
+                ) as resp:
+                    if resp.status == 404:
+                        self._unresolved_app_names.add(package_name)
+                        return
+                    resp.raise_for_status()
+                    data = await resp.json()
+                    name = data.get("name")
+                    if isinstance(name, str) and name:
+                        self.app_names[package_name] = name
+                        self._notify()
+                    else:
+                        self._unresolved_app_names.add(package_name)
+            except Exception as err:
+                _LOGGER.debug("Failed resolving app name for %s: %s", package_name, err)
+            finally:
+                self._pending_app_name_tasks.pop(package_name, None)
+
+        self._pending_app_name_tasks[package_name] = asyncio.create_task(_lookup())
 
     async def async_fetch_artwork(self, art_hash: str) -> tuple[bytes | None, str | None]:
         """Fetch current PNG artwork bytes from /api/art."""
