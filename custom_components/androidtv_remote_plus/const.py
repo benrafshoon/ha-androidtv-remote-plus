@@ -10,7 +10,6 @@ CONF_TOKEN = "token"
 CONF_FINGERPRINT = "fingerprint"
 CONF_DEVICE_ID = "device_id"
 CONF_PAIRING_CODE = "code"
-CONF_REMOTE_MEDIA_PLAYER = "remote_media_player"
 CONF_REMOTE_ENTITY = "remote_entity"
 
 PLATFORMS = ["media_player", "remote"]

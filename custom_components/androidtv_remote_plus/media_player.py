@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-import logging
 from typing import Any
 
 from homeassistant.components.media_player import (
@@ -14,16 +13,13 @@ from homeassistant.components.media_player import (
     MediaType,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_platform, issue_registry as ir
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import AndroidTVRemotePlusConfigEntry
-from .client import BridgeClient
-from .const import ACTIVITY_SCREENSAVER, ANDROID_ACTION_SEEK_TO, DOMAIN
-from .entity import BridgeEntityMixin
-
-_LOGGER = logging.getLogger(__name__)
+from .const import ACTIVITY_SCREENSAVER, ANDROID_ACTION_SEEK_TO
+from .entity import BridgeCoordinator, BridgeEntityMixin
 
 STATE_MAP = {
     "playing": MediaPlayerState.PLAYING,
@@ -53,7 +49,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Android TV Remote Plus media player entity."""
-    async_add_entities([AndroidTVRemotePlusMediaPlayer(entry.runtime_data, entry)])
+    async_add_entities([AndroidTVRemotePlusMediaPlayer(entry.runtime_data)])
     platform = entity_platform.async_get_current_platform()
     platform.async_register_entity_service("fast_forward", {}, "async_media_fast_forward")
     platform.async_register_entity_service("rewind", {}, "async_media_rewind")
@@ -66,50 +62,8 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
     _attr_device_class = MediaPlayerDeviceClass.TV
     _attr_media_content_type = MediaType.VIDEO
 
-    def __init__(
-        self, client: BridgeClient, entry: AndroidTVRemotePlusConfigEntry
-    ) -> None:
-        super().__init__(client, entry, "media_player")
-        self._issue_raised = False
-
-    @property
-    def _disconnect_issue_id(self) -> str:
-        return f"bridge_disconnected_{self._client.device_id}"
-
-    async def async_will_remove_from_hass(self) -> None:
-        await super().async_will_remove_from_hass()
-        if self.hass is not None:
-            ir.async_delete_issue(self.hass, DOMAIN, self._disconnect_issue_id)
-            self._issue_raised = False
-
-    def _on_bridge_reconnected(self) -> None:
-        if self._issue_raised and self.hass is not None:
-            ir.async_delete_issue(self.hass, DOMAIN, self._disconnect_issue_id)
-            self._issue_raised = False
-
-    def _on_disconnect_grace_expired(self) -> None:
-        if self.hass is None:
-            return
-        _LOGGER.warning(
-            "%s is on but Android TV Remote Plus bridge at %s:%s is disconnected",
-            self._client.device_name,
-            self._client.host,
-            self._client.port,
-        )
-        ir.async_create_issue(
-            self.hass,
-            DOMAIN,
-            self._disconnect_issue_id,
-            is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key="bridge_disconnected",
-            translation_placeholders={
-                "name": self._client.device_name,
-                "host": self._client.host,
-                "port": str(self._client.port),
-            },
-        )
-        self._issue_raised = True
+    def __init__(self, coordinator: BridgeCoordinator) -> None:
+        super().__init__(coordinator, "media_player")
 
     @property
     def _np(self) -> dict[str, Any]:
@@ -125,7 +79,7 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
 
     @property
     def state(self) -> MediaPlayerState:
-        if self._is_paired_power_off():
+        if self._coordinator.is_paired_power_off:
             return MediaPlayerState.OFF
         return STATE_MAP.get(self._client.state.get("state", ""), MediaPlayerState.IDLE)
 
@@ -138,13 +92,13 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
 
     @property
     def app_id(self) -> str | None:
-        if self._is_paired_power_off():
+        if self._coordinator.is_paired_power_off:
             return None
         return self._app.get("package") or self._native_activity_package
 
     @property
     def app_name(self) -> str | None:
-        if self._is_paired_power_off():
+        if self._coordinator.is_paired_power_off:
             return None
         if self._is_screensaver_active:
             return ACTIVITY_SCREENSAVER

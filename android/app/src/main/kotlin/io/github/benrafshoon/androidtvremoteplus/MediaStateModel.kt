@@ -2,9 +2,6 @@ package io.github.benrafshoon.androidtvremoteplus
 
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToLong
 
 enum class PlaybackStatus(val wireName: String) {
     IDLE("idle"),
@@ -101,25 +98,5 @@ object PlaybackMath {
         3 -> PlaybackStatus.PLAYING // STATE_PLAYING
         2 -> PlaybackStatus.PAUSED // STATE_PAUSED
         else -> null
-    }
-
-    /**
-     * Computes a clamped target seek position in milliseconds for a relative seek delta.
-     */
-    fun computeSeekTarget(
-        basePositionMs: Long,
-        elapsedMs: Long,
-        playbackSpeed: Float,
-        isPlaying: Boolean,
-        deltaMs: Long,
-        durationMs: Long?
-    ): Long {
-        val progressed = if (isPlaying && elapsedMs > 0) {
-            (elapsedMs * playbackSpeed).roundToLong()
-        } else {
-            0L
-        }
-        val target = max(0L, basePositionMs + progressed + deltaMs)
-        return if (durationMs != null && durationMs > 0L) min(durationMs, target) else target
     }
 }

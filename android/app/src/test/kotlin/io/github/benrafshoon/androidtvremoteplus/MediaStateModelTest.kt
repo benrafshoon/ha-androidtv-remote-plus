@@ -15,25 +15,6 @@ class MediaStateModelTest {
     }
 
     @Test
-    fun computesRelativeSeekTargetWithClamping() {
-        // Playing: base 60s + 5s elapsed * 1.0 + 10s delta = 75s
-        assertEquals(
-            75_000L,
-            PlaybackMath.computeSeekTarget(60_000L, 5_000L, 1.0f, true, 10_000L, 120_000L)
-        )
-        // Paused: elapsed ignored -> base 60s - 70s clamped to 0
-        assertEquals(
-            0L,
-            PlaybackMath.computeSeekTarget(60_000L, 9_000L, 1.0f, false, -70_000L, 120_000L)
-        )
-        // Clamped to duration
-        assertEquals(
-            120_000L,
-            PlaybackMath.computeSeekTarget(115_000L, 0L, 1.0f, false, 15_000L, 120_000L)
-        )
-    }
-
-    @Test
     fun serializesBridgeSnapshotJson() {
         val snapshot = BridgeSnapshot(
             state = PlaybackStatus.PLAYING,

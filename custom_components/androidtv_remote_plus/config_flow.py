@@ -24,7 +24,6 @@ from .const import (
     CONF_PAIRING_CODE,
     CONF_PORT,
     CONF_REMOTE_ENTITY,
-    CONF_REMOTE_MEDIA_PLAYER,
     CONF_TOKEN,
     DEFAULT_PORT,
     DOMAIN,
@@ -33,20 +32,17 @@ from .const import (
 
 def _link_schema(current: dict[str, Any] | None = None) -> vol.Schema:
     cur = current or {}
-
-    def _req(key: str) -> vol.Required:
-        if key in cur:
-            return vol.Required(key, description={"suggested_value": cur[key]})
-        return vol.Required(key)
-
+    key = (
+        vol.Required(
+            CONF_REMOTE_ENTITY,
+            description={"suggested_value": cur[CONF_REMOTE_ENTITY]},
+        )
+        if CONF_REMOTE_ENTITY in cur
+        else vol.Required(CONF_REMOTE_ENTITY)
+    )
     return vol.Schema(
         {
-            _req(CONF_REMOTE_MEDIA_PLAYER): EntitySelector(
-                EntitySelectorConfig(
-                    domain="media_player", integration="androidtv_remote"
-                )
-            ),
-            _req(CONF_REMOTE_ENTITY): EntitySelector(
+            key: EntitySelector(
                 EntitySelectorConfig(domain="remote", integration="androidtv_remote")
             ),
         }
@@ -161,7 +157,7 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_link(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Link the native androidtv_remote media_player and remote entities."""
+        """Link the native androidtv_remote entity."""
         if user_input is not None:
             return self.async_create_entry(
                 title=self._device_name,
@@ -173,7 +169,6 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_DEVICE_ID: self._device_id,
                 },
                 options={
-                    CONF_REMOTE_MEDIA_PLAYER: user_input[CONF_REMOTE_MEDIA_PLAYER],
                     CONF_REMOTE_ENTITY: user_input[CONF_REMOTE_ENTITY],
                 },
             )
@@ -187,7 +182,7 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AndroidTVRemotePlusOptionsFlow(OptionsFlow):
-    """Options flow for updating linked androidtv_remote entities."""
+    """Options flow for updating the linked androidtv_remote entity."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -196,7 +191,6 @@ class AndroidTVRemotePlusOptionsFlow(OptionsFlow):
             return self.async_create_entry(
                 title="",
                 data={
-                    CONF_REMOTE_MEDIA_PLAYER: user_input[CONF_REMOTE_MEDIA_PLAYER],
                     CONF_REMOTE_ENTITY: user_input[CONF_REMOTE_ENTITY],
                 },
             )

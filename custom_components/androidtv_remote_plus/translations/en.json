@@ -18,9 +18,8 @@
       },
       "link": {
         "title": "Link Android TV Remote",
-        "description": "Select the native Android TV Remote media player and remote entities for this TV.",
+        "description": "Select the native Android TV Remote entity for this TV.",
         "data": {
-          "remote_media_player": "Android TV Remote media player",
           "remote_entity": "Android TV Remote entity"
         }
       }
@@ -36,9 +35,8 @@
   "options": {
     "step": {
       "init": {
-        "title": "Linked Android TV Remote entities",
+        "title": "Linked Android TV Remote entity",
         "data": {
-          "remote_media_player": "Android TV Remote media player",
           "remote_entity": "Android TV Remote entity"
         }
       }

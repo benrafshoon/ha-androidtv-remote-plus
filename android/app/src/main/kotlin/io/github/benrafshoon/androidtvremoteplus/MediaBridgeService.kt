@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -15,7 +17,6 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import kotlinx.coroutines.CoroutineScope
@@ -23,9 +24,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.time.Instant
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MediaBridgeService : NotificationListenerService() {
@@ -38,7 +42,11 @@ class MediaBridgeService : NotificationListenerService() {
     private var sessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
     private var artworkJob: Job? = null
+    @Volatile
+    private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
+    private var cachedWatchNextPackage: String? = null
+    private var cachedWatchNextRows: List<WatchNextResolver.Row> = emptyList()
     private var isDreaming: Boolean = false
 
     @Volatile
@@ -63,13 +71,22 @@ class MediaBridgeService : NotificationListenerService() {
             when (intent?.action) {
                 Intent.ACTION_DREAMING_STARTED -> isDreaming = true
                 Intent.ACTION_DREAMING_STOPPED -> isDreaming = false
+                "android.media.VOLUME_CHANGED_ACTION", "android.media.STREAM_MUTE_CHANGED_ACTION" -> {
+                    val stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+                    if (stream != AudioManager.STREAM_MUSIC) return
+                    publishVolumeOnly()
+                    return
+                }
             }
             refreshState()
         }
     }
 
     private val watchNextObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) = refreshState()
+        override fun onChange(selfChange: Boolean) {
+            cachedWatchNextPackage = null
+            refreshState()
+        }
     }
 
     override fun onCreate() {
@@ -226,6 +243,8 @@ class MediaBridgeService : NotificationListenerService() {
 
         if (controller == null) {
             lastArtworkKey = null
+            cachedWatchNextPackage = null
+            cachedWatchNextRows = emptyList()
             currentArtworkBytes = ByteArray(0)
             publishSnapshot(
                 BridgeSnapshot(
@@ -250,7 +269,14 @@ class MediaBridgeService : NotificationListenerService() {
         val positionMs = pb?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN && it >= 0L }
         val positionUpdatedAt = if (positionMs != null) Instant.now().toString() else null
 
-        val watchNextRows = WatchNextResolver.queryForPackage(contentResolver, packageName)
+        val watchNextRows = if (packageName == cachedWatchNextPackage) {
+            cachedWatchNextRows
+        } else {
+            WatchNextResolver.queryForPackage(contentResolver, packageName).also {
+                cachedWatchNextPackage = packageName
+                cachedWatchNextRows = it
+            }
+        }
         val matchedRow = WatchNextResolver.matchRow(watchNextRows, rawTitle, durationMs)
 
         val title = rawTitle ?: matchedRow?.episodeTitle ?: matchedRow?.title
@@ -338,31 +364,10 @@ class MediaBridgeService : NotificationListenerService() {
             "stop" -> controls?.let { it.stop(); true } ?: false
             "next" -> controls?.let { it.skipToNext(); true } ?: false
             "previous" -> controls?.let { it.skipToPrevious(); true } ?: false
-            "fast_forward" -> controls?.let { it.fastForward(); true } ?: false
-            "rewind" -> controls?.let { it.rewind(); true } ?: false
             "seek_to" -> {
                 val posMs = cmd.optLong("position_ms", -1L)
                 if (posMs < 0L || controls == null) false else {
                     controls.seekTo(posMs)
-                    true
-                }
-            }
-            "seek_by" -> {
-                val deltaMs = cmd.optLong("delta_ms", 0L)
-                val pb = activeController?.playbackState
-                if (controls == null || pb == null || pb.position == PlaybackState.PLAYBACK_POSITION_UNKNOWN) {
-                    false
-                } else {
-                    val elapsed = SystemClock.elapsedRealtime() - pb.lastPositionUpdateTime
-                    val target = PlaybackMath.computeSeekTarget(
-                        basePositionMs = pb.position,
-                        elapsedMs = elapsed,
-                        playbackSpeed = pb.playbackSpeed,
-                        isPlaying = pb.state == PlaybackState.STATE_PLAYING,
-                        deltaMs = deltaMs,
-                        durationMs = currentSnapshot.nowPlaying.durationMs
-                    )
-                    controls.seekTo(target)
                     true
                 }
             }
@@ -371,31 +376,19 @@ class MediaBridgeService : NotificationListenerService() {
                 if (level !in 0.0..1.0) false else {
                     val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                     val target = (level * maxVol).roundToInt().coerceIn(0, maxVol)
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-                    refreshState()
+                    scope.launch { startVolumeSet(target) }
                     true
                 }
             }
-            "volume_up" -> {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-                refreshState()
-                true
-            }
-            "volume_down" -> {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-                refreshState()
-                true
-            }
-            "volume_mute" -> {
-                val direction = when {
+            "volume_up" -> adjustVolume(AudioManager.ADJUST_RAISE)
+            "volume_down" -> adjustVolume(AudioManager.ADJUST_LOWER)
+            "volume_mute" -> adjustVolume(
+                when {
                     !cmd.has("muted") -> AudioManager.ADJUST_TOGGLE_MUTE
                     cmd.optBoolean("muted") -> AudioManager.ADJUST_MUTE
                     else -> AudioManager.ADJUST_UNMUTE
                 }
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
-                refreshState()
-                true
-            }
+            )
             "start_screensaver" -> launchComponent("com.android.systemui", "com.android.systemui.Somnambulator")
             "launch_app" -> launchPackage(cmd.optString("package", ""))
             "launch_activity" -> launchComponent(cmd.optString("package", ""), cmd.optString("class", ""))
@@ -436,6 +429,65 @@ class MediaBridgeService : NotificationListenerService() {
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun adjustVolume(direction: Int): Boolean {
+        volumeJob?.cancel()
+        volumeJob = null
+        audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
+        publishVolumeOnly()
+        return true
+    }
+
+    private fun publishVolumeOnly() {
+        publishSnapshot(currentSnapshot.copy(volume = readVolumeState()))
+    }
+
+    private fun isHdmiArcCecActive(): Boolean {
+        val cecEnabled = Settings.Global.getInt(contentResolver, "hdmi_control_enabled", 0) == 1
+        val systemAudioEnabled = Settings.Global.getInt(
+            contentResolver,
+            "hdmi_system_audio_control_enabled",
+            0
+        ) == 1
+        if (!cecEnabled || !systemAudioEnabled) return false
+
+        val outputs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            audioManager.getAudioDevicesForAttributes(MEDIA_AUDIO_ATTRIBUTES)
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).asList()
+        }
+        return outputs.any { device ->
+            device.type == AudioDeviceInfo.TYPE_HDMI_ARC ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    device.type == AudioDeviceInfo.TYPE_HDMI_EARC)
+        }
+    }
+
+    private fun startVolumeSet(target: Int) {
+        volumeJob?.cancel()
+        volumeJob = null
+        val start = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (start == target) {
+            publishVolumeOnly()
+            return
+        }
+        if (!isHdmiArcCecActive()) {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            publishVolumeOnly()
+            return
+        }
+        val direction = if (target > start) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        val steps = abs(target - start)
+        volumeJob = scope.launch {
+            withTimeoutOrNull(VOLUME_STEP_MAX_DURATION_MS) {
+                repeat(steps) { i ->
+                    audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
+                    if (i + 1 < steps) delay(VOLUME_CEC_STEP_DELAY_MS)
+                }
+            }
+            publishVolumeOnly()
         }
     }
 
@@ -519,6 +571,21 @@ class MediaBridgeService : NotificationListenerService() {
     )
 
     companion object {
+        // Hard wall-clock cap for a single volume_set CEC stepping sweep so an accidental
+        // large jump (e.g. to 100%) stops promptly and reports the actual stopped level.
+        private const val VOLUME_STEP_MAX_DURATION_MS = 4_000L
+
+        // Inter-step pacing delay for open-loop HDMI-ARC CEC adjustStreamVolume() sweeps.
+        // Sits just above AOSP HdmiConfig.IRT_MS (300 ms); benchmarked 50-400 ms on Hisense
+        // Android 11 + Samsung ARC soundbar: <=250 ms drops 1-2/5 steps, 300 ms drops 1/7 on
+        // longer sweeps, 325 ms delivered 6/6 steps with 0 drops (up to 13 steps within 4 s).
+        private const val VOLUME_CEC_STEP_DELAY_MS = 325L
+
+        private val MEDIA_AUDIO_ATTRIBUTES = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
         @Volatile
         var activeInstance: MediaBridgeService? = null
             private set

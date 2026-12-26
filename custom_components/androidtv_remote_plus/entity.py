@@ -1,22 +1,21 @@
-"""Shared entity behavior for Android TV Remote Plus."""
+"""Shared coordinator and entity behavior for Android TV Remote Plus."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import logging
 from typing import Any
 
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, callback
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 
-from . import AndroidTVRemotePlusConfigEntry
 from .client import BridgeClient
 from .const import (
     ACTIVITY_HOME,
-    CONF_REMOTE_ENTITY,
-    CONF_REMOTE_MEDIA_PLAYER,
     DEFAULT_SCREENSAVER_PACKAGES,
     DOMAIN,
     LAUNCHER_PACKAGES,
@@ -27,50 +26,178 @@ _LOGGER = logging.getLogger(__name__)
 DISCONNECT_GRACE_SECONDS = 15.0
 
 
+class BridgeCoordinator:
+    """Entry-scoped coordinator for bridge state, native remote tracking, and disconnect grace."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        client: BridgeClient,
+        remote_entity: str,
+    ) -> None:
+        self.hass = hass
+        self.client = client
+        self.remote_entity = remote_entity
+        self.state_changed_event = asyncio.Event()
+
+        self._listeners: set[Callable[[], None]] = set()
+        self._unsub_client: Callable[[], None] | None = None
+        self._unsub_remote: Callable[[], None] | None = None
+        self._disconnect_task: asyncio.Task[None] | None = None
+        self._disconnect_grace_expired = False
+        self._issue_raised = False
+
+    @property
+    def _disconnect_issue_id(self) -> str:
+        return f"bridge_disconnected_{self.client.device_id}"
+
+    def start(self) -> None:
+        """Start the bridge WebSocket client and shared native-remote tracking."""
+        self.client.start()
+        self._unsub_client = self.client.add_listener(self._handle_bridge_update)
+        self._unsub_remote = async_track_state_change_event(
+            self.hass, [self.remote_entity], self._handle_remote_state_change
+        )
+        self._sync_disconnect_monitor()
+
+    async def async_stop(self) -> None:
+        """Stop monitoring, clear active repairs issue, and close the bridge client."""
+        self._cancel_disconnect_monitor()
+        if self._unsub_client is not None:
+            self._unsub_client()
+            self._unsub_client = None
+        if self._unsub_remote is not None:
+            self._unsub_remote()
+            self._unsub_remote = None
+        ir.async_delete_issue(self.hass, DOMAIN, self._disconnect_issue_id)
+        self._issue_raised = False
+        await self.client.async_stop()
+
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        """Register an entity listener notified on bridge or native remote changes."""
+        self._listeners.add(cb)
+        return lambda: self._listeners.discard(cb)
+
+    def _notify(self) -> None:
+        self.state_changed_event.set()
+        self.state_changed_event = asyncio.Event()
+        for listener in tuple(self._listeners):
+            listener()
+
+    def native_remote_state(self) -> Any:
+        return self.hass.states.get(self.remote_entity)
+
+    @property
+    def is_paired_power_off(self) -> bool:
+        st = self.native_remote_state()
+        return st is not None and st.state == STATE_OFF
+
+    @property
+    def is_paired_power_on(self) -> bool:
+        st = self.native_remote_state()
+        return st is not None and st.state == STATE_ON
+
+    @property
+    def available(self) -> bool:
+        """Stay available during standby and the post-disconnect grace window."""
+        if self.client.connected or self.is_paired_power_off:
+            return True
+        return self.is_paired_power_on and not self._disconnect_grace_expired
+
+    def _cancel_disconnect_monitor(self) -> None:
+        if self._disconnect_task is not None and not self._disconnect_task.done():
+            self._disconnect_task.cancel()
+        self._disconnect_task = None
+
+    def _sync_disconnect_monitor(self) -> None:
+        if self.client.connected:
+            self._cancel_disconnect_monitor()
+            self._disconnect_grace_expired = False
+            if self._issue_raised:
+                ir.async_delete_issue(self.hass, DOMAIN, self._disconnect_issue_id)
+                self._issue_raised = False
+            return
+        if self.is_paired_power_on:
+            if not self._disconnect_grace_expired and (
+                self._disconnect_task is None or self._disconnect_task.done()
+            ):
+                self._disconnect_task = asyncio.create_task(
+                    self._async_disconnect_grace_timeout()
+                )
+        else:
+            self._cancel_disconnect_monitor()
+            self._disconnect_grace_expired = False
+
+    async def _async_disconnect_grace_timeout(self) -> None:
+        try:
+            await asyncio.sleep(DISCONNECT_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            return
+        if self.client.connected or not self.is_paired_power_on:
+            return
+        self._disconnect_grace_expired = True
+        _LOGGER.warning(
+            "%s is on but Android TV Remote Plus bridge at %s:%s is disconnected",
+            self.client.device_name,
+            self.client.host,
+            self.client.port,
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._disconnect_issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="bridge_disconnected",
+            translation_placeholders={
+                "name": self.client.device_name,
+                "host": self.client.host,
+                "port": str(self.client.port),
+            },
+        )
+        self._issue_raised = True
+        self._notify()
+
+    @callback
+    def _handle_bridge_update(self) -> None:
+        self._sync_disconnect_monitor()
+        self._notify()
+
+    @callback
+    def _handle_remote_state_change(self, event: Event) -> None:
+        self._sync_disconnect_monitor()
+        self._notify()
+        new_state = event.data.get("new_state") if hasattr(event, "data") else None
+        if (
+            new_state is not None
+            and new_state.state == STATE_ON
+            and not self.client.connected
+        ):
+            self.client.trigger_reconnect()
+
+
 class BridgeEntityMixin:
-    """Common device metadata, push subscriptions, and native androidtv_remote helpers."""
+    """Common device metadata, state helpers, and native androidtv_remote delegation."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
 
-    def __init__(
-        self,
-        client: BridgeClient,
-        entry: AndroidTVRemotePlusConfigEntry,
-        unique_suffix: str,
-    ) -> None:
-        self._client = client
-        self._entry = entry
-        self._disconnect_task: asyncio.Task[None] | None = None
-        self._disconnect_grace_expired = False
-        self._attr_unique_id = f"{client.device_id}_{unique_suffix}"
+    def __init__(self, coordinator: BridgeCoordinator, unique_suffix: str) -> None:
+        self._coordinator = coordinator
+        self._client = coordinator.client
+        self._attr_unique_id = f"{coordinator.client.device_id}_{unique_suffix}"
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, client.device_id)},
-            name=client.device_name,
+            identifiers={(DOMAIN, coordinator.client.device_id)},
+            name=coordinator.client.device_name,
         )
 
     @property
-    def _remote_entity(self) -> str:
-        return str(self._entry.options[CONF_REMOTE_ENTITY])
-
-    def _native_remote_state(self) -> Any:
-        if self.hass is None:
-            return None
-        return self.hass.states.get(self._remote_entity)
-
-    def _paired_power_state(self) -> str | None:
-        st = self._native_remote_state()
-        return st.state if st is not None else None
-
-    def _is_paired_power_off(self) -> bool:
-        return self._paired_power_state() == STATE_OFF
-
-    def _is_paired_power_on(self) -> bool:
-        return self._paired_power_state() == STATE_ON
+    def available(self) -> bool:
+        return self._coordinator.available
 
     @property
     def _native_activity_package(self) -> str | None:
-        st = self._native_remote_state()
+        st = self._coordinator.native_remote_state()
         if st is None or st.state != STATE_ON:
             return None
         attrs = getattr(st, "attributes", None) or {}
@@ -79,7 +206,7 @@ class BridgeEntityMixin:
 
     @property
     def _is_screensaver_active(self) -> bool:
-        if not self._is_paired_power_on():
+        if not self._coordinator.is_paired_power_on:
             return False
         return bool(self._client.state.get("dreaming")) or (
             self._native_activity_package in DEFAULT_SCREENSAVER_PACKAGES
@@ -101,13 +228,6 @@ class BridgeEntityMixin:
                 return app["package"]
         return name
 
-    @property
-    def available(self) -> bool:
-        """Stay available during standby and the post-disconnect grace window."""
-        if self._client.connected or self._is_paired_power_off():
-            return True
-        return self._is_paired_power_on() and not self._disconnect_grace_expired
-
     def _guard_not_self(self, target_entity_id: str) -> bool:
         if not target_entity_id or target_entity_id == getattr(self, "entity_id", None):
             _LOGGER.error(
@@ -119,24 +239,24 @@ class BridgeEntityMixin:
         return True
 
     async def _async_call_power(self, service: str) -> None:
-        target = self._remote_entity
+        target = self._coordinator.remote_entity
         if not self._guard_not_self(target):
             return
-        await self.hass.services.async_call(
+        await self._coordinator.hass.services.async_call(
             "remote", service, {"entity_id": target}, blocking=True
         )
 
     async def _async_send_remote_command(
         self, command: str | list[str], **kwargs: Any
     ) -> None:
-        target = self._remote_entity
+        target = self._coordinator.remote_entity
         if not self._guard_not_self(target):
             return
         data: dict[str, Any] = {"entity_id": target, "command": command}
         for key in ("num_repeats", "delay_secs", "hold_secs"):
             if key in kwargs and kwargs[key] is not None:
                 data[key] = kwargs[key]
-        await self.hass.services.async_call(
+        await self._coordinator.hass.services.async_call(
             "remote", "send_command", data, blocking=True
         )
 
@@ -150,19 +270,15 @@ class BridgeEntityMixin:
                 await_ack=dismiss_after,
             )
         if not launched:
-            target = str(self._entry.options[CONF_REMOTE_MEDIA_PLAYER])
+            target = self._coordinator.remote_entity
             if not self._guard_not_self(target):
                 return
-            st = self.hass.states.get(target)
+            st = self._coordinator.native_remote_state()
             if st is not None and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                await self.hass.services.async_call(
-                    "media_player",
-                    "play_media",
-                    {
-                        "entity_id": target,
-                        "media_content_type": "app",
-                        "media_content_id": package_name,
-                    },
+                await self._coordinator.hass.services.async_call(
+                    "remote",
+                    "turn_on",
+                    {"entity_id": target, "activity": package_name},
                     blocking=True,
                 )
                 launched = True
@@ -170,71 +286,4 @@ class BridgeEntityMixin:
             await self._async_send_remote_command(["BACK"])
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(self._client.add_listener(self._handle_state_update))
-        self.async_on_remove(
-            async_track_state_change_event(
-                self.hass, [self._remote_entity], self._handle_remote_state_change
-            )
-        )
-        self._sync_disconnect_monitor()
-
-    async def async_will_remove_from_hass(self) -> None:
-        self._cancel_disconnect_monitor()
-
-    def _cancel_disconnect_monitor(self) -> None:
-        if self._disconnect_task is not None and not self._disconnect_task.done():
-            self._disconnect_task.cancel()
-        self._disconnect_task = None
-
-    def _on_disconnect_grace_expired(self) -> None:
-        """Hook invoked when the disconnect grace window expires while TV is on."""
-
-    def _on_bridge_reconnected(self) -> None:
-        """Hook invoked when the bridge reconnects."""
-
-    def _sync_disconnect_monitor(self) -> None:
-        if self.hass is None:
-            return
-        if self._client.connected:
-            self._cancel_disconnect_monitor()
-            self._disconnect_grace_expired = False
-            self._on_bridge_reconnected()
-            return
-        if self._is_paired_power_on():
-            if not self._disconnect_grace_expired and (
-                self._disconnect_task is None or self._disconnect_task.done()
-            ):
-                self._disconnect_task = asyncio.create_task(
-                    self._async_disconnect_grace_timeout()
-                )
-        else:
-            self._cancel_disconnect_monitor()
-            self._disconnect_grace_expired = False
-
-    async def _async_disconnect_grace_timeout(self) -> None:
-        try:
-            await asyncio.sleep(DISCONNECT_GRACE_SECONDS)
-        except asyncio.CancelledError:
-            return
-        if self._client.connected or not self._is_paired_power_on() or self.hass is None:
-            return
-        self._disconnect_grace_expired = True
-        self._on_disconnect_grace_expired()
-        self.async_write_ha_state()
-
-    @callback
-    def _handle_state_update(self) -> None:
-        self._sync_disconnect_monitor()
-        self.async_write_ha_state()
-
-    @callback
-    def _handle_remote_state_change(self, event: Event) -> None:
-        self._sync_disconnect_monitor()
-        self.async_write_ha_state()
-        new_state = event.data.get("new_state") if hasattr(event, "data") else None
-        if (
-            new_state is not None
-            and new_state.state == STATE_ON
-            and not self._client.connected
-        ):
-            self._client.trigger_reconnect()
+        self.async_on_remove(self._coordinator.add_listener(self.async_write_ha_state))

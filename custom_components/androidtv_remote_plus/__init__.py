@@ -12,12 +12,14 @@ from .const import (
     CONF_FINGERPRINT,
     CONF_HOST,
     CONF_PORT,
+    CONF_REMOTE_ENTITY,
     CONF_TOKEN,
     DEFAULT_PORT,
     PLATFORMS,
 )
+from .entity import BridgeCoordinator
 
-type AndroidTVRemotePlusConfigEntry = ConfigEntry[BridgeClient]
+type AndroidTVRemotePlusConfigEntry = ConfigEntry[BridgeCoordinator]
 
 
 async def async_setup_entry(
@@ -33,8 +35,13 @@ async def async_setup_entry(
         device_id=entry.data[CONF_DEVICE_ID],
         device_name=entry.title,
     )
-    entry.runtime_data = client
-    client.start()
+    coordinator = BridgeCoordinator(
+        hass=hass,
+        client=client,
+        remote_entity=str(entry.options[CONF_REMOTE_ENTITY]),
+    )
+    entry.runtime_data = coordinator
+    coordinator.start()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

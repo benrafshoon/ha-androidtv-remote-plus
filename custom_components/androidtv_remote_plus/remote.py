@@ -7,13 +7,12 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from homeassistant.components.remote import RemoteEntity, RemoteEntityFeature
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import AndroidTVRemotePlusConfigEntry
-from .client import BridgeClient
 from .const import ACTIVITY_HOME, ACTIVITY_SCREENSAVER, LAUNCHER_PACKAGES
-from .entity import BridgeEntityMixin
+from .entity import BridgeCoordinator, BridgeEntityMixin
 
 WAKE_CONNECT_TIMEOUT = 10.0
 WAKE_SCREENSAVER_SETTLE_SECONDS = 0.75
@@ -26,7 +25,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Android TV Remote Plus remote entity."""
-    async_add_entities([AndroidTVRemotePlusRemote(entry.runtime_data, entry)])
+    async_add_entities([AndroidTVRemotePlusRemote(entry.runtime_data)])
 
 
 class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
@@ -35,25 +34,8 @@ class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
     _attr_name = None
     _attr_supported_features = RemoteEntityFeature.ACTIVITY
 
-    def __init__(
-        self, client: BridgeClient, entry: AndroidTVRemotePlusConfigEntry
-    ) -> None:
-        super().__init__(client, entry, "remote")
-        self._state_changed_event = asyncio.Event()
-
-    def _notify_state_changed(self) -> None:
-        self._state_changed_event.set()
-        self._state_changed_event = asyncio.Event()
-
-    @callback
-    def _handle_state_update(self) -> None:
-        self._notify_state_changed()
-        super()._handle_state_update()
-
-    @callback
-    def _handle_remote_state_change(self, event: Event) -> None:
-        self._notify_state_changed()
-        super()._handle_remote_state_change(event)
+    def __init__(self, coordinator: BridgeCoordinator) -> None:
+        super().__init__(coordinator, "remote")
 
     async def _async_wait_for(
         self, predicate: Callable[[], bool], timeout: float
@@ -67,7 +49,7 @@ class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return predicate()
-            event = self._state_changed_event
+            event = self._coordinator.state_changed_event
             try:
                 await asyncio.wait_for(event.wait(), timeout=remaining)
             except TimeoutError:
@@ -76,10 +58,12 @@ class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
 
     async def _async_wake_tv(self) -> bool:
         """Wake TV if off and await power-on. Returns True if woken."""
-        if not self._is_paired_power_off():
+        if not self._coordinator.is_paired_power_off:
             return False
         await self._async_call_power("turn_on")
-        await self._async_wait_for(self._is_paired_power_on, WAKE_CONNECT_TIMEOUT)
+        await self._async_wait_for(
+            lambda: self._coordinator.is_paired_power_on, WAKE_CONNECT_TIMEOUT
+        )
         return True
 
     async def _async_wake_and_wait_for_bridge(
@@ -101,7 +85,7 @@ class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
 
     @property
     def is_on(self) -> bool:
-        return self._is_paired_power_on()
+        return self._coordinator.is_paired_power_on
 
     @property
     def activity_list(self) -> list[str]:
@@ -138,13 +122,13 @@ class AndroidTVRemotePlusRemote(BridgeEntityMixin, RemoteEntity):
                 return
             await self._client.async_send_command({"action": "start_screensaver"})
             await self._async_wait_for(
-                lambda: self._is_screensaver_active or self._is_paired_power_off(),
+                lambda: self._is_screensaver_active or self._coordinator.is_paired_power_off,
                 SCREENSAVER_VERIFY_TIMEOUT,
             )
             if (
                 not self._is_screensaver_active
                 and self._client.connected
-                and self._is_paired_power_on()
+                and self._coordinator.is_paired_power_on
                 and self._native_activity_package in (None, *LAUNCHER_PACKAGES)
             ):
                 await self._client.async_send_command({"action": "start_screensaver"})
