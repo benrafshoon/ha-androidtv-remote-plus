@@ -188,13 +188,24 @@ class BridgeCoordinator:
         self._sync_disconnect_monitor()
         self._ensure_native_app_name()
         self._notify()
-        new_state = event.data.get("new_state") if hasattr(event, "data") else None
+        data = event.data if hasattr(event, "data") else {}
+        new_state = data.get("new_state")
         if (
             new_state is not None
             and new_state.state == STATE_ON
             and not self.client.connected
         ):
             self.client.trigger_reconnect()
+            return
+        if (
+            self.client.connected
+            and self.client.state.get("app_visible") is not None
+        ):
+            old_state = data.get("old_state")
+            old_pkg = (getattr(old_state, "attributes", None) or {}).get("current_activity")
+            new_pkg = (getattr(new_state, "attributes", None) or {}).get("current_activity")
+            if old_pkg != new_pkg:
+                self.client.request_state_refresh()
 
 
 class BridgeEntityMixin:

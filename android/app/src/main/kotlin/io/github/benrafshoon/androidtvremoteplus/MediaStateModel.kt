@@ -46,6 +46,8 @@ data class BridgeSnapshot(
     val appId: String? = null,
     val appName: String? = null,
     val dreaming: Boolean = false,
+    val hasNotification: Boolean = false,
+    val appVisible: Boolean? = null,
     val nowPlaying: NowPlaying = NowPlaying(),
     val volume: VolumeState = VolumeState(),
     val upNext: List<UpNextItem> = emptyList()
@@ -53,6 +55,8 @@ data class BridgeSnapshot(
     fun toJson(): JSONObject = JSONObject().apply {
         put("state", state.wireName)
         put("dreaming", dreaming)
+        put("has_notification", hasNotification)
+        put("app_visible", appVisible ?: JSONObject.NULL)
         put("app", JSONObject().apply {
             put("package", appId ?: JSONObject.NULL)
             put("name", appName ?: JSONObject.NULL)
@@ -94,9 +98,40 @@ data class SessionCandidate(
     val lastUpdateTime: Long
 )
 
+data class UsageActivityEvent(
+    val type: Int,
+    val packageName: String,
+    val className: String? = null
+)
+
+data class UsageVisibility(
+    val visible: Boolean,
+    val pendingStopCheck: Boolean
+)
+
 object PlaybackMath {
     private const val STATE_PAUSED = 2
     private const val STATE_PLAYING = 3
+    private const val EVENT_ACTIVITY_RESUMED = 1
+    private const val EVENT_ACTIVITY_PAUSED = 2
+    private const val EVENT_ACTIVITY_STOPPED = 23
+
+    private val OPAQUE_PACKAGES = setOf(
+        "com.android.tv.settings",
+        "com.google.android.apps.tv.dreamx",
+        "com.google.android.backdrop"
+    )
+
+    private val OPAQUE_CLASSES = setOf(
+        "android.service.dreams.DreamActivity",
+        "com.google.android.apps.tv.launcherx.home.HomeActivity",
+        "com.google.android.tvlauncher.MainActivity"
+    )
+
+    fun isTrackedUsageEvent(eventType: Int): Boolean =
+        eventType == EVENT_ACTIVITY_RESUMED ||
+            eventType == EVENT_ACTIVITY_PAUSED ||
+            eventType == EVENT_ACTIVITY_STOPPED
 
     private fun isTransitioningPlaybackState(androidState: Int?): Boolean = when (androidState) {
         4, 5, 6, 8, 9, 10, 11 -> true // FF, RW, BUFFERING, CONNECTING, SKIPPING_*
@@ -147,5 +182,56 @@ object PlaybackMath {
         }
 
         return bestPausedIndex ?: 0
+    }
+
+    /**
+     * Determines whether [targetPackage] is currently visible on screen from chronological
+     * UsageEvents (staying visible behind translucent overlays such as Quick Settings, while
+     * treating Home, Full Settings, Screensaver, and stopped activities as not visible).
+     */
+    fun resolveAppVisibility(
+        events: List<UsageActivityEvent>,
+        targetPackage: String
+    ): UsageVisibility {
+        if (targetPackage.isEmpty() || events.isEmpty()) {
+            return UsageVisibility(visible = false, pendingStopCheck = false)
+        }
+
+        var topPackage: String? = null
+        var topClass: String? = null
+        val visibleTargetClasses = HashSet<String>()
+
+        for (event in events) {
+            when (event.type) {
+                EVENT_ACTIVITY_RESUMED -> {
+                    topPackage = event.packageName
+                    topClass = event.className
+                    if (event.packageName == targetPackage) {
+                        visibleTargetClasses.add(event.className.orEmpty())
+                    }
+                }
+                EVENT_ACTIVITY_PAUSED -> {
+                    if (event.packageName == targetPackage) {
+                        visibleTargetClasses.add(event.className.orEmpty())
+                    }
+                }
+                EVENT_ACTIVITY_STOPPED -> {
+                    if (event.packageName == targetPackage) {
+                        visibleTargetClasses.remove(event.className.orEmpty())
+                    }
+                }
+            }
+        }
+
+        if (topPackage == targetPackage && visibleTargetClasses.isNotEmpty()) {
+            return UsageVisibility(visible = true, pendingStopCheck = false)
+        }
+        if (topPackage != null && (topPackage in OPAQUE_PACKAGES || topClass in OPAQUE_CLASSES)) {
+            return UsageVisibility(visible = false, pendingStopCheck = false)
+        }
+        return UsageVisibility(
+            visible = visibleTargetClasses.isNotEmpty(),
+            pendingStopCheck = visibleTargetClasses.isNotEmpty()
+        )
     }
 }

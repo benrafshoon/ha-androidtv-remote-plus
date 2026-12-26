@@ -123,6 +123,7 @@ class BridgeClient:
         self._task: asyncio.Task[None] | None = None
         self._unresolved_app_names: set[str] = set()
         self._pending_app_name_tasks: dict[str, asyncio.Task[None]] = {}
+        self._refresh_task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
         self._stopped = False
 
@@ -165,12 +166,30 @@ class BridgeClient:
         for task in tuple(self._pending_app_name_tasks.values()):
             task.cancel()
         self._pending_app_name_tasks.clear()
+        if self._refresh_task is not None:
+            self._refresh_task.cancel()
+            self._refresh_task = None
         self.connected = False
         self.connected_event.clear()
 
     def trigger_reconnect(self) -> None:
         """Interrupt reconnect backoff sleep so the client retries immediately."""
         self._wake_event.set()
+
+    def request_state_refresh(self) -> None:
+        """Ask the TV bridge to re-evaluate and broadcast current state."""
+        if not self.connected or self._refresh_task is not None:
+            return
+
+        async def _refresh() -> None:
+            try:
+                await self.async_send_command({"action": "refresh_state"})
+            except Exception as err:
+                _LOGGER.debug("Failed requesting bridge state refresh: %s", err)
+            finally:
+                self._refresh_task = None
+
+        self._refresh_task = asyncio.create_task(_refresh())
 
     async def _run_loop(self) -> None:
         delay = RECONNECT_BASE_DELAY

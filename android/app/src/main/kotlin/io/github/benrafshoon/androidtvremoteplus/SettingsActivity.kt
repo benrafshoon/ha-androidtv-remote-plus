@@ -63,6 +63,12 @@ class SettingsActivity : Activity() {
                 )
             }
         }
+        val usageBtn = Button(this).apply {
+            text = "Open Usage Access Settings (Overlay Visibility)"
+            setOnClickListener {
+                startSafe(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            }
+        }
 
         container.addView(title)
         container.addView(statusText)
@@ -70,6 +76,7 @@ class SettingsActivity : Activity() {
         container.addView(notifBtn)
         container.addView(listingsBtn)
         container.addView(overlayBtn)
+        container.addView(usageBtn)
 
         setContentView(ScrollView(this).apply { addView(container) })
     }
@@ -94,6 +101,7 @@ class SettingsActivity : Activity() {
         val listingsGranted =
             checkSelfPermission(PERMISSION_READ_TV_LISTINGS) == PackageManager.PERMISSION_GRANTED
         val overlayGranted = Settings.canDrawOverlays(this)
+        val usageGranted = MediaBridgeService.hasUsageStatsPermission(this)
 
         statusText.text = buildString {
             if (svc != null) {
@@ -109,6 +117,7 @@ class SettingsActivity : Activity() {
             appendLine("Notification access: ${if (notifGranted) "Granted" else "Missing"}")
             appendLine("Watch Next (READ_TV_LISTINGS): ${if (listingsGranted) "Granted" else "Missing"}")
             appendLine("Display over apps (SYSTEM_ALERT_WINDOW): ${if (overlayGranted) "Granted" else "Missing"}")
+            appendLine("Usage access (PACKAGE_USAGE_STATS): ${if (usageGranted) "Granted" else "Missing"}")
             appendLine("Version: ${BuildConfig.VERSION_NAME}")
         }
     }

@@ -66,11 +66,31 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
         super().__init__(coordinator, "media_player")
 
     @property
+    def _is_stale_background_session(self) -> bool:
+        """True when the bridge MediaSession is a background app without a MediaStyle notification."""
+        bridge_pkg = (self._client.state.get("app") or {}).get("package")
+        native_pkg = self._native_activity_package
+        if not bridge_pkg or not native_pkg or bridge_pkg == native_pkg:
+            return False
+        if (
+            self._client.state.get("state") in ("playing", "paused")
+            and self._client.state.get("has_notification")
+        ):
+            return False
+        if self._is_screensaver_active:
+            return True
+        return self._client.state.get("app_visible") is not True
+
+    @property
     def _np(self) -> dict[str, Any]:
+        if self._coordinator.is_paired_power_off or self._is_stale_background_session:
+            return {}
         return self._client.state.get("now_playing") or {}
 
     @property
     def _app(self) -> dict[str, Any]:
+        if self._is_stale_background_session:
+            return {}
         return self._client.state.get("app") or {}
 
     @property
@@ -81,6 +101,8 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
     def state(self) -> MediaPlayerState:
         if self._coordinator.is_paired_power_off:
             return MediaPlayerState.OFF
+        if self._is_stale_background_session:
+            return MediaPlayerState.IDLE
         return STATE_MAP.get(self._client.state.get("state", ""), MediaPlayerState.IDLE)
 
     @property
@@ -165,6 +187,8 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        if self._coordinator.is_paired_power_off or self._is_stale_background_session:
+            return {}
         up_next = self._client.state.get("up_next")
         return {"up_next": up_next} if up_next else {}
 

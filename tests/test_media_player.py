@@ -43,6 +43,7 @@ def _make_client(connected: bool = True, state: dict | None = None, apps: list |
         async_stop=AsyncMock(),
         add_listener=lambda cb: (lambda: None),
         trigger_reconnect=lambda: None,
+        request_state_refresh=lambda: None,
         ensure_app_name=lambda pkg: None,
         async_send_command=AsyncMock(return_value=True),
         async_fetch_artwork=AsyncMock(return_value=(b"PNG", "image/png")),
@@ -563,3 +564,168 @@ def test_client_ensure_app_name_fetches_caches_and_deduplicates():
         assert len(calls) == 2
 
     asyncio.run(_run())
+
+
+def test_stale_background_paused_session_suppressed_by_foreground_activity():
+    apps = [
+        {"package": "com.tubitv", "name": "Tubi"},
+        {"package": "com.peacocktv.peacockandroid", "name": "Peacock TV"},
+    ]
+    client = _make_client(
+        connected=True,
+        state={
+            "state": "paused",
+            "app": {"package": "com.tubitv", "name": "Tubi"},
+            "now_playing": {
+                "title": "Step Brothers",
+                "duration_ms": 5_873_000,
+                "position_ms": 2_474_000,
+                "supported_actions": ANDROID_ACTION_SEEK_TO,
+                "art_hash": "tubiart",
+            },
+            "volume": {"level": 0.15, "muted": False},
+            "up_next": [{"title": "Next Movie"}],
+        },
+        apps=apps,
+    )
+    hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.google.android.apps.tv.launcherx"},
+            )
+        }
+    )
+    coord = _make_coordinator(hass, client)
+    mp = AndroidTVRemotePlusMediaPlayer(coord)
+
+    # On Home screen: stale paused Tubi session is suppressed
+    assert mp.state == MediaPlayerState.IDLE
+    assert mp.app_id == "com.google.android.apps.tv.launcherx"
+    assert mp.app_name == ACTIVITY_HOME
+    assert mp.source == ACTIVITY_HOME
+    assert mp.media_title is None
+    assert mp.media_duration is None
+    assert mp.media_position is None
+    assert mp.media_image_hash is None
+    assert mp.extra_state_attributes == {}
+    assert MediaPlayerEntityFeature.SEEK not in mp.supported_features
+    assert mp.volume_level == 0.15
+
+    # Ghost background PLAYING without a MediaStyle notification stays suppressed
+    client.state["state"] = "playing"
+    client.state["has_notification"] = False
+    assert mp.state == MediaPlayerState.IDLE
+    assert mp.app_name == ACTIVITY_HOME
+    assert mp.media_title is None
+
+    # Browsing another app (Peacock): shows Peacock TV idle instead of Tubi
+    client.state["state"] = "paused"
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.peacocktv.peacockandroid"},
+            )
+        }
+    )
+    assert mp.state == MediaPlayerState.IDLE
+    assert mp.app_id == "com.peacocktv.peacockandroid"
+    assert mp.app_name == "Peacock TV"
+    assert mp.media_title is None
+
+    # Returning to Tubi restores paused session and metadata
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.tubitv"},
+            )
+        }
+    )
+    assert mp.state == MediaPlayerState.PAUSED
+    assert mp.app_name == "Tubi"
+    assert mp.media_title == "Step Brothers"
+    assert mp.media_image_hash == "tubiart"
+    assert mp.extra_state_attributes == {"up_next": [{"title": "Next Movie"}]}
+    assert MediaPlayerEntityFeature.SEEK in mp.supported_features
+
+    # Native remote unavailable -> do not suppress paused session
+    coord.hass = _make_hass({"remote.living_room_tv_native": "unavailable"})
+    assert mp.state == MediaPlayerState.PAUSED
+    assert mp.media_title == "Step Brothers"
+
+    # Background PLAYING or PAUSED with MediaStyle notification (e.g. Spotify on Home) is NOT suppressed
+    client.state = {
+        "state": "playing",
+        "has_notification": True,
+        "app": {"package": "com.google.android.apps.mediashell", "name": "Google Cast"},
+        "now_playing": {"title": "Linus And Lucy"},
+    }
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.google.android.apps.tv.launcherx"},
+            )
+        }
+    )
+    assert mp.state == MediaPlayerState.PLAYING
+    assert mp.app_id == "com.google.android.apps.mediashell"
+    assert mp.app_name == "Google Cast"
+    assert mp.media_title == "Linus And Lucy"
+
+    client.state["state"] = "paused"
+    assert mp.state == MediaPlayerState.PAUSED
+    assert mp.media_title == "Linus And Lucy"
+
+    # Translucent overlay (e.g. Quick Settings) keeps visible paused app shown
+    refreshes: list[int] = []
+    client.request_state_refresh = lambda: refreshes.append(1)
+    client.state = {
+        "state": "paused",
+        "has_notification": False,
+        "app_visible": True,
+        "app": {"package": "com.tubitv", "name": "Tubi"},
+        "now_playing": {"title": "Step Brothers"},
+    }
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.google.android.apps.tv.launcherx"},
+            )
+        }
+    )
+    assert mp.state == MediaPlayerState.PAUSED
+    assert mp.app_name == "Tubi"
+    assert mp.media_title == "Step Brothers"
+
+    # Screensaver over paused app still shows idle even if app_visible was not yet cleared
+    coord.hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.google.android.apps.tv.dreamx"},
+            )
+        }
+    )
+    assert mp.state == MediaPlayerState.IDLE
+    assert mp.app_name == ACTIVITY_SCREENSAVER
+    assert mp.media_title is None
+
+    # Activity change triggers bridge refresh_state when app_visible is supported
+    coord._handle_remote_state_change(
+        SimpleNamespace(
+            data={
+                "old_state": SimpleNamespace(
+                    state="on", attributes={"current_activity": "com.tubitv"}
+                ),
+                "new_state": SimpleNamespace(
+                    state="on",
+                    attributes={"current_activity": "com.google.android.apps.tv.launcherx"},
+                ),
+            }
+        )
+    )
+    assert refreshes == [1]

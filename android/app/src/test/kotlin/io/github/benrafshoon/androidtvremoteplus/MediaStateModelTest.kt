@@ -21,6 +21,8 @@ class MediaStateModelTest {
             appId = "com.peacocktv.peacockandroid",
             appName = "Peacock TV",
             dreaming = true,
+            hasNotification = true,
+            appVisible = true,
             nowPlaying = NowPlaying(
                 title = "Fez Dates Donna",
                 seriesTitle = "That '70s Show",
@@ -37,6 +39,8 @@ class MediaStateModelTest {
         val json = snapshot.toJson()
         assertEquals("playing", json.getString("state"))
         assertEquals(true, json.getBoolean("dreaming"))
+        assertEquals(true, json.getBoolean("has_notification"))
+        assertEquals(true, json.getBoolean("app_visible"))
         assertEquals("Peacock TV", json.getJSONObject("app").getString("name"))
         assertEquals("Fez Dates Donna", json.getJSONObject("now_playing").getString("title"))
         assertEquals("abcdef0123456789", json.getJSONObject("now_playing").getString("art_hash"))
@@ -111,5 +115,70 @@ class MediaStateModelTest {
             SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L)
         )
         assertEquals(1, PlaybackMath.selectActiveSessionIndex(fallbackToPausedWhenCurrentGone, currentId = "cast"))
+    }
+
+    @Test
+    fun resolveAppVisibilityDistinguishesTranslucentOverlaysFromOpaqueScreens() {
+        val quickSettingsOverTubi = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(1, "com.google.android.apps.tv.launcherx", "com.google.android.apps.tv.launcherx.dashboard.DashboardActivity")
+        )
+        assertEquals(
+            UsageVisibility(visible = true, pendingStopCheck = true),
+            PlaybackMath.resolveAppVisibility(quickSettingsOverTubi, "com.tubitv")
+        )
+
+        val homeAfterTubi = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(1, "com.google.android.apps.tv.launcherx", "com.google.android.apps.tv.launcherx.home.HomeActivity")
+        )
+        assertEquals(
+            UsageVisibility(visible = false, pendingStopCheck = false),
+            PlaybackMath.resolveAppVisibility(homeAfterTubi, "com.tubitv")
+        )
+
+        val fullSettingsOverTubi = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(1, "com.android.tv.settings", "com.android.tv.settings.MainSettings")
+        )
+        assertEquals(
+            UsageVisibility(visible = false, pendingStopCheck = false),
+            PlaybackMath.resolveAppVisibility(fullSettingsOverTubi, "com.tubitv")
+        )
+
+        val screensaverOverTubi = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(1, "com.google.android.apps.tv.dreamx", "android.service.dreams.DreamActivity")
+        )
+        assertEquals(
+            UsageVisibility(visible = false, pendingStopCheck = false),
+            PlaybackMath.resolveAppVisibility(screensaverOverTubi, "com.tubitv")
+        )
+
+        val peacockStoppedTubi = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.activities.MainActivity"),
+            UsageActivityEvent(1, "com.peacocktv.peacockandroid", "com.peacock.peacocktv.GoogleMainActivity"),
+            UsageActivityEvent(23, "com.tubitv", "com.tubitv.activities.MainActivity")
+        )
+        assertEquals(
+            UsageVisibility(visible = false, pendingStopCheck = false),
+            PlaybackMath.resolveAppVisibility(peacockStoppedTubi, "com.tubitv")
+        )
+
+        val multiActivitySameApp = listOf(
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.MainActivity"),
+            UsageActivityEvent(2, "com.tubitv", "com.tubitv.MainActivity"),
+            UsageActivityEvent(1, "com.tubitv", "com.tubitv.PlayerActivity"),
+            UsageActivityEvent(23, "com.tubitv", "com.tubitv.MainActivity")
+        )
+        assertEquals(
+            UsageVisibility(visible = true, pendingStopCheck = false),
+            PlaybackMath.resolveAppVisibility(multiActivitySameApp, "com.tubitv")
+        )
     }
 }

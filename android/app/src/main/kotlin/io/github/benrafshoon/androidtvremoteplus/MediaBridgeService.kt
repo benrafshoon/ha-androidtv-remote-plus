@@ -1,6 +1,9 @@
 package io.github.benrafshoon.androidtvremoteplus
 
+import android.app.AppOpsManager
 import android.app.Notification
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -19,6 +22,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -41,10 +45,12 @@ class MediaBridgeService : NotificationListenerService() {
     private lateinit var tlsManager: TlsManager
     private lateinit var mdnsAdvertiser: MdnsAdvertiser
     private lateinit var audioManager: AudioManager
+    private var usageStatsManager: UsageStatsManager? = null
     private var server: BridgeServer? = null
     private var sessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
     private var artworkJob: Job? = null
+    private var visibilityRecheckJob: Job? = null
     @Volatile
     private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
@@ -102,6 +108,7 @@ class MediaBridgeService : NotificationListenerService() {
         tlsManager = TlsManager()
         mdnsAdvertiser = MdnsAdvertiser(this)
         audioManager = getSystemService(AudioManager::class.java)
+        usageStatsManager = getSystemService(UsageStatsManager::class.java)
         sessionManager = getSystemService(MediaSessionManager::class.java)
 
         val bridgeServer = BridgeServer(
@@ -244,6 +251,15 @@ class MediaBridgeService : NotificationListenerService() {
         }
     }
 
+    private fun safeActiveNotifications(): List<StatusBarNotification> = try {
+        activeNotifications?.asList().orEmpty()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun hasActiveMediaNotification(token: MediaSession.Token): Boolean =
+        safeActiveNotifications().any { extractMediaSessionToken(it) == token }
+
     private fun mergeNotificationControllers(
         active: List<MediaController>,
         excludeToken: MediaSession.Token? = null
@@ -257,12 +273,7 @@ class MediaBridgeService : NotificationListenerService() {
         // Some system players (notably Google Cast / com.google.android.apps.mediashell)
         // call setActive(false) shortly after creating their MediaSession while continuing
         // to update PlaybackState and MediaMetadata via an ongoing MediaStyle notification.
-        val notifications = try {
-            activeNotifications.orEmpty()
-        } catch (_: Exception) {
-            emptyArray()
-        }
-        for (sbn in notifications) {
+        for (sbn in safeActiveNotifications()) {
             val token = extractMediaSessionToken(sbn) ?: continue
             if (!seenTokens.add(token)) continue
             val controller = if (activeController?.sessionToken == token) {
@@ -305,6 +316,8 @@ class MediaBridgeService : NotificationListenerService() {
     private fun detachController() {
         artworkJob?.cancel()
         artworkJob = null
+        visibilityRecheckJob?.cancel()
+        visibilityRecheckJob = null
         lastArtworkKey = null
         try {
             activeController?.unregisterCallback(controllerCallback)
@@ -313,11 +326,34 @@ class MediaBridgeService : NotificationListenerService() {
         activeController = null
     }
 
-    private fun refreshState() {
+    private fun resolvePackageVisibility(targetPackage: String): UsageVisibility? {
+        if (targetPackage.isEmpty() || !hasUsageStatsPermission(this)) return null
+        val mgr = usageStatsManager ?: return null
+        val now = System.currentTimeMillis()
+        val usageEvents = try {
+            mgr.queryEvents(now - USAGE_EVENTS_LOOKBACK_MS, now)
+        } catch (_: Exception) {
+            return null
+        } ?: return null
+        val events = ArrayList<UsageActivityEvent>()
+        val event = UsageEvents.Event()
+        while (usageEvents.hasNextEvent()) {
+            usageEvents.getNextEvent(event)
+            if (PlaybackMath.isTrackedUsageEvent(event.eventType)) {
+                val pkg = event.packageName ?: continue
+                events.add(UsageActivityEvent(event.eventType, pkg, event.className))
+            }
+        }
+        return PlaybackMath.resolveAppVisibility(events, targetPackage)
+    }
+
+    private fun refreshState(scheduleVisibilityRecheck: Boolean = true) {
         val controller = activeController
         val volume = readVolumeState()
 
         if (controller == null) {
+            visibilityRecheckJob?.cancel()
+            visibilityRecheckJob = null
             cachedWatchNextPackage = null
             cachedWatchNextRows = emptyList()
             currentArtwork = ResolvedArtwork()
@@ -387,11 +423,27 @@ class MediaBridgeService : NotificationListenerService() {
             packageName == currentSnapshot.appId -> currentSnapshot.nowPlaying.artHash
             else -> null
         }
+        val visibility = resolvePackageVisibility(packageName)
+        if (visibility?.pendingStopCheck == true) {
+            if (scheduleVisibilityRecheck) {
+                visibilityRecheckJob?.cancel()
+                visibilityRecheckJob = scope.launch {
+                    delay(VISIBILITY_STOP_RECHECK_DELAY_MS)
+                    refreshState(scheduleVisibilityRecheck = false)
+                }
+            }
+        } else {
+            visibilityRecheckJob?.cancel()
+            visibilityRecheckJob = null
+        }
+
         val snapshot = BridgeSnapshot(
             state = status,
             appId = packageName.takeIf { it.isNotEmpty() },
             appName = appName,
             dreaming = isDreaming,
+            hasNotification = hasActiveMediaNotification(controller.sessionToken),
+            appVisible = visibility?.visible,
             nowPlaying = NowPlaying(
                 title = title,
                 artist = artist,
@@ -470,6 +522,10 @@ class MediaBridgeService : NotificationListenerService() {
                 }
             )
             "start_screensaver" -> launchComponent("com.android.systemui", "com.android.systemui.Somnambulator")
+            "refresh_state" -> {
+                scope.launch { refreshState() }
+                true
+            }
             "launch_app" -> launchPackage(cmd.optString("package", ""))
             "launch_activity" -> launchComponent(cmd.optString("package", ""), cmd.optString("class", ""))
             "launch_intent_uri" -> launchIntentUri(cmd.optString("intent_uri", ""))
@@ -643,6 +699,9 @@ class MediaBridgeService : NotificationListenerService() {
         // large jump (e.g. to 100%) stops promptly and reports the actual stopped level.
         private const val VOLUME_STEP_MAX_DURATION_MS = 4_000L
 
+        private const val USAGE_EVENTS_LOOKBACK_MS = 6L * 60L * 60L * 1000L
+        private const val VISIBILITY_STOP_RECHECK_DELAY_MS = 2_500L
+
         // Inter-step pacing delay for open-loop HDMI-ARC CEC adjustStreamVolume() sweeps.
         // Sits just above AOSP HdmiConfig.IRT_MS (300 ms); benchmarked 50-400 ms on Hisense
         // Android 11 + Samsung ARC soundbar: <=250 ms drops 1-2/5 steps, 300 ms drops 1/7 on
@@ -657,5 +716,24 @@ class MediaBridgeService : NotificationListenerService() {
         @Volatile
         var activeInstance: MediaBridgeService? = null
             private set
+
+        fun hasUsageStatsPermission(context: Context): Boolean {
+            val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            }
+            return mode == AppOpsManager.MODE_ALLOWED
+        }
     }
 }
