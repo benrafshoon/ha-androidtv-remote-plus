@@ -7,24 +7,33 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.media.MediaMetadata
 import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import kotlin.math.max
-import kotlin.math.roundToInt
 
-data class ResolvedArtwork(
-    val pngBytes: ByteArray,
-    val hash: String?
+class ResolvedArtwork(
+    val bytes: ByteArray = ByteArray(0),
+    val contentType: String = ArtworkResolver.MIME_WEBP,
+    val hash: String? = null
 )
 
 object ArtworkResolver {
-    private const val MAX_ARTWORK_SIZE_PX = 256
+    internal const val MIME_WEBP = "image/webp"
+    private const val APP_ICON_SIZE_PX = 512
+    private const val WEBP_QUALITY = 85
     private const val MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
     private const val HTTP_TIMEOUT_MS = 5000
+
+    private val WEBP_FORMAT = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Bitmap.CompressFormat.WEBP_LOSSY
+    } else {
+        @Suppress("DEPRECATION")
+        Bitmap.CompressFormat.WEBP
+    }
 
     private val BITMAP_KEYS = arrayOf(
         MediaMetadata.METADATA_KEY_DISPLAY_ICON,
@@ -39,10 +48,10 @@ object ArtworkResolver {
     )
 
     sealed interface Source {
-        data object None : Source
-        data class EmbeddedBitmap(val bitmap: Bitmap, val fallbackPackage: String) : Source
-        data class UriSource(val uri: String, val fallbackPackage: String) : Source
-        data class AppIcon(val packageName: String) : Source
+        object None : Source
+        class EmbeddedBitmap(val bitmap: Bitmap) : Source
+        class UriSource(val uri: String, val fallbackPackage: String) : Source
+        class AppIcon(val packageName: String) : Source
     }
 
     fun selectSource(
@@ -54,7 +63,7 @@ object ArtworkResolver {
             for (key in BITMAP_KEYS) {
                 val bitmap = metadata.getBitmap(key)
                 if (bitmap != null && !bitmap.isRecycled) {
-                    return Source.EmbeddedBitmap(bitmap, packageName)
+                    return Source.EmbeddedBitmap(bitmap)
                 }
             }
             for (key in URI_KEYS) {
@@ -72,30 +81,18 @@ object ArtworkResolver {
 
     suspend fun resolve(context: Context, source: Source): ResolvedArtwork =
         withContext(Dispatchers.IO) {
-            val bytes = when (source) {
-                Source.None -> ByteArray(0)
-                is Source.EmbeddedBitmap -> {
-                    if (!source.bitmap.isRecycled) {
-                        encodeBitmapToPng(source.bitmap, recycleInput = false)
-                    } else {
-                        loadAppIconPng(context, source.fallbackPackage)
-                    }
-                }
-                is Source.UriSource -> {
-                    val bitmap = loadBitmapFromUri(context, source.uri)
-                    if (bitmap != null) {
-                        encodeBitmapToPng(bitmap, recycleInput = true)
-                    } else {
-                        loadAppIconPng(context, source.fallbackPackage)
-                    }
-                }
-                is Source.AppIcon -> loadAppIconPng(context, source.packageName)
+            val (bytes, contentType) = when (source) {
+                Source.None -> return@withContext ResolvedArtwork()
+                is Source.UriSource -> loadImageFromUri(context, source.uri)
+                    ?: (loadAppIconWebp(context, source.fallbackPackage) to MIME_WEBP)
+                is Source.EmbeddedBitmap -> encodeBitmapToWebp(source.bitmap) to MIME_WEBP
+                is Source.AppIcon -> loadAppIconWebp(context, source.packageName) to MIME_WEBP
             }
             val hash = if (bytes.isNotEmpty()) TlsManager.sha256Hex(bytes).take(16) else null
-            ResolvedArtwork(bytes, hash)
+            ResolvedArtwork(bytes, contentType, hash)
         }
 
-    private fun loadBitmapFromUri(context: Context, uriString: String): Bitmap? {
+    private fun loadImageFromUri(context: Context, uriString: String): Pair<ByteArray, String>? {
         return try {
             val bytes = when {
                 uriString.startsWith("http://", ignoreCase = true) ||
@@ -104,7 +101,13 @@ object ArtworkResolver {
                     readBoundedBytes(it)
                 }
             } ?: return null
-            decodeSampledBitmap(bytes)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val mimeType = bounds.outMimeType
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || mimeType.isNullOrEmpty()) {
+                return null
+            }
+            bytes to mimeType
         } catch (_: Exception) {
             null
         }
@@ -137,58 +140,26 @@ object ArtworkResolver {
         return out.toByteArray()
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-        var sampleSize = 1
-        var maxDim = max(bounds.outWidth, bounds.outHeight)
-        while (maxDim / 2 >= MAX_ARTWORK_SIZE_PX) {
-            sampleSize *= 2
-            maxDim /= 2
+    private fun loadAppIconWebp(context: Context, packageName: String): ByteArray {
+        val drawable = try {
+            context.packageManager.getApplicationIcon(packageName)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return ByteArray(0)
         }
-
-        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
-    }
-
-    private fun loadAppIconPng(context: Context, packageName: String): ByteArray {
-        if (packageName.isEmpty()) return ByteArray(0)
+        val bitmap = Bitmap.createBitmap(APP_ICON_SIZE_PX, APP_ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
         return try {
-            val drawable = context.packageManager.getApplicationIcon(packageName)
-            val bitmap = Bitmap.createBitmap(
-                MAX_ARTWORK_SIZE_PX,
-                MAX_ARTWORK_SIZE_PX,
-                Bitmap.Config.ARGB_8888
-            )
             val canvas = Canvas(bitmap)
             drawable.setBounds(0, 0, canvas.width, canvas.height)
             drawable.draw(canvas)
-            encodeBitmapToPng(bitmap, recycleInput = true)
-        } catch (_: PackageManager.NameNotFoundException) {
-            ByteArray(0)
+            encodeBitmapToWebp(bitmap)
+        } finally {
+            bitmap.recycle()
         }
     }
 
-    private fun encodeBitmapToPng(bitmap: Bitmap, recycleInput: Boolean): ByteArray {
-        val maxDim = max(bitmap.width, bitmap.height)
-        val outputBitmap = if (maxDim > MAX_ARTWORK_SIZE_PX) {
-            val scale = MAX_ARTWORK_SIZE_PX.toFloat() / maxDim
-            val width = max(1, (bitmap.width * scale).roundToInt())
-            val height = max(1, (bitmap.height * scale).roundToInt())
-            Bitmap.createScaledBitmap(bitmap, width, height, true)
-        } else {
-            bitmap
-        }
-
-        return try {
-            val out = ByteArrayOutputStream()
-            outputBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            out.toByteArray()
-        } finally {
-            if (outputBitmap !== bitmap) outputBitmap.recycle()
-            if (recycleInput) bitmap.recycle()
-        }
+    private fun encodeBitmapToWebp(bitmap: Bitmap): ByteArray {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(WEBP_FORMAT, WEBP_QUALITY, out)
+        return out.toByteArray()
     }
 }

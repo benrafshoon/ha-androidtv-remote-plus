@@ -24,7 +24,7 @@ class BridgeServer(
     private val config: BridgeConfig,
     private val deviceNameProvider: () -> String,
     private val snapshotProvider: () -> BridgeSnapshot,
-    private val artworkProvider: () -> ByteArray,
+    private val artworkProvider: () -> ResolvedArtwork,
     private val appsProvider: () -> List<AppEntry>,
     private val appNameProvider: (String) -> String?,
     private val onCommand: (JSONObject) -> Boolean,
@@ -213,11 +213,11 @@ class BridgeServer(
             }
 
             request.method == "GET" && request.path == "/api/art" -> {
-                val png = artworkProvider()
-                if (png.isEmpty()) {
+                val art = artworkProvider()
+                if (art.bytes.isEmpty()) {
                     writeJsonResponse(output, 404, "Not Found", """{"error":"no_artwork"}""")
                 } else {
-                    writeResponse(output, 200, "OK", "image/png", png)
+                    writeResponse(output, 200, "OK", art.contentType, art.bytes)
                 }
             }
 

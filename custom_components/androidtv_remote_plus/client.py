@@ -289,7 +289,7 @@ class BridgeClient:
         self._pending_app_name_tasks[package_name] = asyncio.create_task(_lookup())
 
     async def async_fetch_artwork(self, art_hash: str) -> tuple[bytes | None, str | None]:
-        """Fetch current PNG artwork bytes from /api/art."""
+        """Fetch current artwork bytes and content type from /api/art."""
         url = f"https://{self.host}:{self.port}/api/art?v={art_hash}"
         try:
             async with self._session.get(

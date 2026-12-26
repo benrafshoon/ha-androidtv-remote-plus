@@ -48,6 +48,7 @@ class MediaBridgeService : NotificationListenerService() {
     @Volatile
     private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
+    private var metadataVersion: Long = 0L
     private var cachedWatchNextPackage: String? = null
     private var cachedWatchNextRows: List<WatchNextResolver.Row> = emptyList()
     private var isDreaming: Boolean = false
@@ -56,7 +57,7 @@ class MediaBridgeService : NotificationListenerService() {
     private var currentSnapshot: BridgeSnapshot = BridgeSnapshot()
 
     @Volatile
-    private var currentArtworkBytes: ByteArray = ByteArray(0)
+    private var currentArtwork: ResolvedArtwork = ResolvedArtwork()
 
     private val sessionsListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -65,7 +66,10 @@ class MediaBridgeService : NotificationListenerService() {
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) = refreshState()
-        override fun onMetadataChanged(metadata: MediaMetadata?) = refreshState()
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            metadataVersion++
+            refreshState()
+        }
         override fun onSessionDestroyed() = refreshActiveSessions(excludeToken = activeController?.sessionToken)
     }
 
@@ -106,7 +110,7 @@ class MediaBridgeService : NotificationListenerService() {
             config = config,
             deviceNameProvider = ::resolveDeviceName,
             snapshotProvider = { currentSnapshot },
-            artworkProvider = { currentArtworkBytes },
+            artworkProvider = { currentArtwork },
             appsProvider = ::queryLaunchableApps,
             appNameProvider = ::resolveInstalledAppName,
             onCommand = ::handleCommand,
@@ -293,6 +297,9 @@ class MediaBridgeService : NotificationListenerService() {
     }
 
     private fun detachController() {
+        artworkJob?.cancel()
+        artworkJob = null
+        lastArtworkKey = null
         try {
             activeController?.unregisterCallback(controllerCallback)
         } catch (_: Exception) {
@@ -305,10 +312,9 @@ class MediaBridgeService : NotificationListenerService() {
         val volume = readVolumeState()
 
         if (controller == null) {
-            lastArtworkKey = null
             cachedWatchNextPackage = null
             cachedWatchNextRows = emptyList()
-            currentArtworkBytes = ByteArray(0)
+            currentArtwork = ResolvedArtwork()
             publishSnapshot(
                 BridgeSnapshot(
                     state = PlaybackStatus.IDLE,
@@ -364,7 +370,12 @@ class MediaBridgeService : NotificationListenerService() {
             }
 
         val artSource = ArtworkResolver.selectSource(metadata, matchedRow?.posterUri, packageName)
-        val artKey = artworkCacheKey(artSource, packageName, title)
+        val artKey = when (artSource) {
+            ArtworkResolver.Source.None -> "none"
+            is ArtworkResolver.Source.UriSource -> "uri:${artSource.uri}"
+            is ArtworkResolver.Source.AppIcon -> "icon:${artSource.packageName}"
+            is ArtworkResolver.Source.EmbeddedBitmap -> "bmp:$metadataVersion"
+        }
         val preservedArtHash = when {
             artSource == ArtworkResolver.Source.None -> null
             packageName == currentSnapshot.appId -> currentSnapshot.nowPlaying.artHash
@@ -398,7 +409,7 @@ class MediaBridgeService : NotificationListenerService() {
             artworkJob?.cancel()
             artworkJob = scope.launch {
                 val resolved = ArtworkResolver.resolve(this@MediaBridgeService, artSource)
-                currentArtworkBytes = resolved.pngBytes
+                currentArtwork = resolved
                 val updated = currentSnapshot.copy(
                     nowPlaying = currentSnapshot.nowPlaying.copy(artHash = resolved.hash)
                 )
@@ -612,18 +623,6 @@ class MediaBridgeService : NotificationListenerService() {
 
     private fun extractArtist(metadata: MediaMetadata?): String? =
         metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
-
-    private fun artworkCacheKey(
-        source: ArtworkResolver.Source,
-        packageName: String,
-        title: String?
-    ): String = when (source) {
-        ArtworkResolver.Source.None -> "none"
-        is ArtworkResolver.Source.UriSource -> "uri:${source.uri}"
-        is ArtworkResolver.Source.AppIcon -> "icon:${source.packageName}"
-        is ArtworkResolver.Source.EmbeddedBitmap ->
-            "bmp:$packageName\u0000${title.orEmpty()}\u0000${source.bitmap.width}x${source.bitmap.height}"
-    }
 
     data class ServiceStatus(
         val port: Int,
