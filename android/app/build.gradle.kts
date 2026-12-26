@@ -58,6 +58,11 @@ android {
         shaders = false
     }
 
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     packaging {
         resources {
             excludes += listOf(
