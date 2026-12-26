@@ -88,15 +88,64 @@ data class BridgeSnapshot(
     }
 }
 
+data class SessionCandidate(
+    val id: Any,
+    val playbackState: Int?,
+    val lastUpdateTime: Long
+)
+
 object PlaybackMath {
+    private const val STATE_PAUSED = 2
+    private const val STATE_PLAYING = 3
+
+    private fun isTransitioningPlaybackState(androidState: Int?): Boolean = when (androidState) {
+        4, 5, 6, 8, 9, 10, 11 -> true // FF, RW, BUFFERING, CONNECTING, SKIPPING_*
+        else -> false
+    }
+
     /**
      * Maps Android PlaybackState integer constants to simplified statuses.
      * Transient buffering (state=6) returns null so the caller retains the previous status.
      */
     fun mapPlaybackState(androidState: Int): PlaybackStatus? = when (androidState) {
         0, 1, 7 -> PlaybackStatus.IDLE // STATE_NONE, STATE_STOPPED, STATE_ERROR
-        3 -> PlaybackStatus.PLAYING // STATE_PLAYING
-        2 -> PlaybackStatus.PAUSED // STATE_PAUSED
+        STATE_PLAYING -> PlaybackStatus.PLAYING
+        STATE_PAUSED -> PlaybackStatus.PAUSED
         else -> null
+    }
+
+    /**
+     * Selects the best MediaSession index without falling back to stale paused background apps
+     * when the current session (e.g., Google Cast) transiently buffers or pauses during track switches.
+     */
+    fun selectActiveSessionIndex(
+        candidates: List<SessionCandidate>,
+        currentId: Any?
+    ): Int {
+        if (candidates.isEmpty()) return -1
+
+        val byRecency = compareBy<Int> { candidates[it].lastUpdateTime }
+            .thenBy { if (candidates[it].id == currentId) 1 else 0 }
+            .thenBy { -it }
+        fun bestMatching(predicate: (Int?) -> Boolean): Int? =
+            candidates.indices.filter { predicate(candidates[it].playbackState) }.maxWithOrNull(byRecency)
+
+        bestMatching { it == STATE_PLAYING }?.let { return it }
+        bestMatching(::isTransitioningPlaybackState)?.let { return it }
+
+        val bestPausedIndex = bestMatching { it == STATE_PAUSED }
+        val currentIndex = currentId?.let { id -> candidates.indexOfFirst { it.id == id } } ?: -1
+        if (currentIndex >= 0) {
+            val current = candidates[currentIndex]
+            if (bestPausedIndex != null &&
+                current.lastUpdateTime > 0L &&
+                candidates[bestPausedIndex].lastUpdateTime > current.lastUpdateTime
+            ) {
+                return bestPausedIndex
+            }
+            return currentIndex
+        }
+
+        return bestPausedIndex ?: 0
     }
 }

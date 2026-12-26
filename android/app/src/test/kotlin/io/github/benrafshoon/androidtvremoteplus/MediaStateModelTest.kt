@@ -42,4 +42,74 @@ class MediaStateModelTest {
         assertEquals("abcdef0123456789", json.getJSONObject("now_playing").getString("art_hash"))
         assertEquals(0.25, json.getJSONObject("volume").getDouble("level"), 0.001)
     }
+
+    @Test
+    fun selectActiveSessionKeepsBufferingSessionOverPausedBackgroundSession() {
+        val candidates = listOf(
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L), // PAUSED
+            SessionCandidate(id = "cast", playbackState = 6, lastUpdateTime = 2_000L) // BUFFERING
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(candidates, currentId = "cast"))
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(candidates, currentId = "tubi"))
+    }
+
+    @Test
+    fun selectActiveSessionKeepsCurrentOverStalePausedSessionDuringTransientStates() {
+        val pausedCastAfterTubi = listOf(
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L),
+            SessionCandidate(id = "cast", playbackState = 2, lastUpdateTime = 2_000L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(pausedCastAfterTubi, currentId = "cast"))
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(pausedCastAfterTubi, currentId = null))
+
+        val stoppedCastAfterTubi = listOf(
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L),
+            SessionCandidate(id = "cast", playbackState = 1, lastUpdateTime = 2_000L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(stoppedCastAfterTubi, currentId = "cast"))
+
+        val nullStateCast = listOf(
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L),
+            SessionCandidate(id = "cast", playbackState = null, lastUpdateTime = 0L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(nullStateCast, currentId = "cast"))
+    }
+
+    @Test
+    fun selectActiveSessionSwitchesWhenAnotherSessionPlaysOrUpdatesMoreRecently() {
+        val newlyPausedTubi = listOf(
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 3_000L),
+            SessionCandidate(id = "cast", playbackState = 2, lastUpdateTime = 2_000L)
+        )
+        assertEquals(0, PlaybackMath.selectActiveSessionIndex(newlyPausedTubi, currentId = "cast"))
+
+        val playingBeatsBuffering = listOf(
+            SessionCandidate(id = "cast", playbackState = 6, lastUpdateTime = 2_000L),
+            SessionCandidate(id = "tubi", playbackState = 3, lastUpdateTime = 3_000L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(playingBeatsBuffering, currentId = "cast"))
+
+        val newerPlayingWins = listOf(
+            SessionCandidate(id = "tubi", playbackState = 3, lastUpdateTime = 1_000L),
+            SessionCandidate(id = "cast", playbackState = 3, lastUpdateTime = 3_000L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(newerPlayingWins, currentId = "tubi"))
+    }
+
+    @Test
+    fun selectActiveSessionHandlesEmptyAndFallbackCases() {
+        assertEquals(-1, PlaybackMath.selectActiveSessionIndex(emptyList(), currentId = "cast"))
+
+        val stoppedOnly = listOf(
+            SessionCandidate(id = "peacock", playbackState = 1, lastUpdateTime = 1_000L),
+            SessionCandidate(id = "other", playbackState = 0, lastUpdateTime = 2_000L)
+        )
+        assertEquals(0, PlaybackMath.selectActiveSessionIndex(stoppedOnly, currentId = null))
+
+        val fallbackToPausedWhenCurrentGone = listOf(
+            SessionCandidate(id = "peacock", playbackState = 1, lastUpdateTime = 2_000L),
+            SessionCandidate(id = "tubi", playbackState = 2, lastUpdateTime = 1_000L)
+        )
+        assertEquals(1, PlaybackMath.selectActiveSessionIndex(fallbackToPausedWhenCurrentGone, currentId = "cast"))
+    }
 }

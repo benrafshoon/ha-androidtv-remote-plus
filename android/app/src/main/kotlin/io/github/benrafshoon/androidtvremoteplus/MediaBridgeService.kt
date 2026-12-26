@@ -282,11 +282,17 @@ class MediaBridgeService : NotificationListenerService() {
     }
 
     private fun updateActiveController(controllers: List<MediaController>) {
-        val chosen = controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PAUSED
-        } ?: controllers.firstOrNull()
+        val candidates = controllers.map { controller ->
+            val pb = controller.playbackState
+            SessionCandidate(
+                id = controller.sessionToken,
+                playbackState = pb?.state,
+                lastUpdateTime = pb?.lastPositionUpdateTime ?: 0L
+            )
+        }
+        val chosen = controllers.getOrNull(
+            PlaybackMath.selectActiveSessionIndex(candidates, activeController?.sessionToken)
+        )
 
         if (chosen?.sessionToken != activeController?.sessionToken) {
             detachController()
