@@ -228,6 +228,7 @@ class BridgeClient:
         ) as ws:
             self._ws = ws
             self.connected = True
+            self.app_names.clear()
             self._unresolved_app_names.clear()
             await self._async_refresh_apps()
             self.connected_event.set()
@@ -235,13 +236,25 @@ class BridgeClient:
             try:
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.TEXT:
-                        self.state = msg.json()
-                        app = self.state.get("app") or {}
-                        pkg = app.get("package")
-                        name = app.get("name")
-                        if isinstance(pkg, str) and pkg and isinstance(name, str) and name and name != pkg:
-                            self.app_names[pkg] = name
-                            self._unresolved_app_names.discard(pkg)
+                        data = msg.json()
+                        if isinstance(data.get("apps"), list):
+                            self.apps = data["apps"]
+                            self.app_names.clear()
+                            self._unresolved_app_names.clear()
+                        else:
+                            self.state = data
+                            app = self.state.get("app") or {}
+                            pkg = app.get("package")
+                            name = app.get("name")
+                            if (
+                                isinstance(pkg, str)
+                                and pkg
+                                and isinstance(name, str)
+                                and name
+                                and name != pkg
+                            ):
+                                self.app_names[pkg] = name
+                                self._unresolved_app_names.discard(pkg)
                         self._notify()
                     elif msg.type in (
                         aiohttp.WSMsgType.CLOSE,

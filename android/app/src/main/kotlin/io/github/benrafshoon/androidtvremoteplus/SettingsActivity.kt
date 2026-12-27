@@ -49,7 +49,7 @@ class SettingsActivity : Activity() {
         val listingsBtn = Button(this).apply {
             text = "Grant Watch Next Permission (READ_TV_LISTINGS)"
             setOnClickListener {
-                requestPermissions(arrayOf(PERMISSION_READ_TV_LISTINGS), 101)
+                requestPermissions(arrayOf(MediaBridgeService.PERMISSION_READ_TV_LISTINGS), 101)
             }
         }
         val overlayBtn = Button(this).apply {
@@ -83,6 +83,7 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        MediaBridgeService.activeInstance?.ensureWatchNextObserver()
         renderStatus()
     }
 
@@ -99,7 +100,8 @@ class SettingsActivity : Activity() {
         val svc = MediaBridgeService.activeInstance
         val notifGranted = isNotificationListenerEnabled()
         val listingsGranted =
-            checkSelfPermission(PERMISSION_READ_TV_LISTINGS) == PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(MediaBridgeService.PERMISSION_READ_TV_LISTINGS) ==
+                PackageManager.PERMISSION_GRANTED
         val overlayGranted = Settings.canDrawOverlays(this)
         val usageGranted = MediaBridgeService.hasUsageStatsPermission(this)
 
@@ -133,9 +135,5 @@ class SettingsActivity : Activity() {
             startActivity(intent)
         } catch (_: Exception) {
         }
-    }
-
-    companion object {
-        private const val PERMISSION_READ_TV_LISTINGS = "android.permission.READ_TV_LISTINGS"
     }
 }

@@ -33,6 +33,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.time.Instant
@@ -51,12 +52,14 @@ class MediaBridgeService : NotificationListenerService() {
     private var activeController: MediaController? = null
     private var artworkJob: Job? = null
     private var visibilityRecheckJob: Job? = null
+    private var appsBroadcastJob: Job? = null
     @Volatile
     private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
     private var metadataVersion: Long = 0L
     private var cachedWatchNextPackage: String? = null
     private var cachedWatchNextRows: List<WatchNextResolver.Row> = emptyList()
+    private var watchNextRegistered: Boolean = false
     private var isDreaming: Boolean = false
 
     @Volatile
@@ -93,6 +96,10 @@ class MediaBridgeService : NotificationListenerService() {
             }
             refreshState()
         }
+    }
+
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) = scheduleAppsBroadcast()
     }
 
     private val watchNextObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -133,21 +140,18 @@ class MediaBridgeService : NotificationListenerService() {
             addAction(Intent.ACTION_DREAMING_STARTED)
             addAction(Intent.ACTION_DREAMING_STOPPED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(systemReceiver, systemFilter, Context.RECEIVER_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(systemReceiver, systemFilter)
-        }
+        registerExportedReceiver(systemReceiver, systemFilter)
 
-        try {
-            contentResolver.registerContentObserver(
-                WatchNextResolver.WATCH_NEXT_URI,
-                true,
-                watchNextObserver
-            )
-        } catch (_: Exception) {
+        val packageFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
         }
+        registerExportedReceiver(packageReceiver, packageFilter)
+
+        registerWatchNextObservers()
 
         activeInstance = this
     }
@@ -195,6 +199,10 @@ class MediaBridgeService : NotificationListenerService() {
         } catch (_: Exception) {
         }
         try {
+            unregisterReceiver(packageReceiver)
+        } catch (_: Exception) {
+        }
+        try {
             contentResolver.unregisterContentObserver(watchNextObserver)
         } catch (_: Exception) {
         }
@@ -217,6 +225,48 @@ class MediaBridgeService : NotificationListenerService() {
         val code = config.resetPairing()
         advertiseMdns()
         return code
+    }
+
+    fun ensureWatchNextObserver() {
+        if (registerWatchNextObservers()) {
+            cachedWatchNextPackage = null
+            refreshState()
+        }
+    }
+
+    private fun registerExportedReceiver(receiver: BroadcastReceiver, filter: IntentFilter) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun registerWatchNextObservers(): Boolean {
+        if (watchNextRegistered) return false
+        if (checkSelfPermission(PERMISSION_READ_TV_LISTINGS) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        var registered = false
+        for (uri in listOf(WatchNextResolver.WATCH_NEXT_URI, WatchNextResolver.PREVIEW_URI)) {
+            try {
+                contentResolver.registerContentObserver(uri, true, watchNextObserver)
+                registered = true
+            } catch (_: Exception) {
+            }
+        }
+        watchNextRegistered = registered
+        return registered
+    }
+
+    private fun scheduleAppsBroadcast() {
+        appsBroadcastJob?.cancel()
+        appsBroadcastJob = scope.launch {
+            delay(APPS_BROADCAST_DEBOUNCE_MS)
+            val apps = withContext(Dispatchers.IO) { queryLaunchableApps() }
+            server?.broadcastApps(apps)
+        }
     }
 
     private fun advertiseMdns() {
@@ -701,6 +751,8 @@ class MediaBridgeService : NotificationListenerService() {
 
         private const val USAGE_EVENTS_LOOKBACK_MS = 6L * 60L * 60L * 1000L
         private const val VISIBILITY_STOP_RECHECK_DELAY_MS = 2_500L
+        private const val APPS_BROADCAST_DEBOUNCE_MS = 500L
+        internal const val PERMISSION_READ_TV_LISTINGS = "android.permission.READ_TV_LISTINGS"
 
         // Inter-step pacing delay for open-loop HDMI-ARC CEC adjustStreamVolume() sweeps.
         // Sits just above AOSP HdmiConfig.IRT_MS (300 ms); benchmarked 50-400 ms on Hisense

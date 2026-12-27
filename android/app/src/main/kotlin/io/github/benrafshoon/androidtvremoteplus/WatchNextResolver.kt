@@ -7,7 +7,7 @@ import kotlin.math.abs
 
 object WatchNextResolver {
     val WATCH_NEXT_URI: Uri by lazy { Uri.parse("content://android.media.tv/watch_next_program") }
-    private val PREVIEW_URI: Uri by lazy { Uri.parse("content://android.media.tv/preview_program") }
+    val PREVIEW_URI: Uri by lazy { Uri.parse("content://android.media.tv/preview_program") }
 
     data class Row(
         val packageName: String,

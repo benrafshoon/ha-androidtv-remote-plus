@@ -558,35 +558,36 @@ def test_non_launchable_app_name_resolution_for_cast_and_system_apps():
     assert rem.current_activity == "System App"
 
 
+class _FakeHttpResp:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status = status
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            raise RuntimeError(f"HTTP {self.status}")
+
+    async def json(self) -> Any:
+        return self._body
+
+
 def test_client_ensure_app_name_fetches_caches_and_deduplicates():
     from custom_components.androidtv_remote_plus.client import BridgeClient
 
     calls: list[str] = []
 
-    class _FakeResp:
-        def __init__(self, status: int, body: dict[str, Any]) -> None:
-            self.status = status
-            self._body = body
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        def raise_for_status(self) -> None:
-            if self.status >= 400:
-                raise RuntimeError(f"HTTP {self.status}")
-
-        async def json(self) -> dict[str, Any]:
-            return self._body
-
     class _FakeSession:
-        def get(self, url: str, **kwargs: Any) -> _FakeResp:
+        def get(self, url: str, **kwargs: Any) -> _FakeHttpResp:
             calls.append(url)
             if "com.vt.tv.input" in url:
-                return _FakeResp(200, {"package": "com.vt.tv.input", "name": "Inputs"})
-            return _FakeResp(404, {"error": "not_found"})
+                return _FakeHttpResp(200, {"package": "com.vt.tv.input", "name": "Inputs"})
+            return _FakeHttpResp(404, {"error": "not_found"})
 
     async def _run():
         client = BridgeClient(
@@ -623,6 +624,113 @@ def test_client_ensure_app_name_fetches_caches_and_deduplicates():
 
         client.ensure_app_name("com.example.missing")
         assert len(calls) == 2
+
+    asyncio.run(_run())
+
+
+def test_client_ws_apps_push_updates_sources_and_clears_name_caches():
+    import aiohttp
+
+    from custom_components.androidtv_remote_plus.client import BridgeClient
+
+    class _FakeWs:
+        def __init__(self, payloads: list[dict[str, Any]]) -> None:
+            self._payloads = payloads
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._payloads:
+                raise StopAsyncIteration
+            payload = self._payloads.pop(0)
+            return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, json=lambda: payload)
+
+    ws_frames = [
+        {
+            "state": "playing",
+            "app": {"package": "com.hulu.livingroomplus", "name": "Hulu"},
+        },
+        {"apps": [{"package": "com.google.android.youtube.tv", "name": "YouTube"}]},
+        {
+            "state": "paused",
+            "app": {"package": "com.example.newapp", "name": "New App"},
+        },
+    ]
+
+    class _FakeSession:
+        def get(self, url: str, **kwargs: Any) -> _FakeHttpResp:
+            return _FakeHttpResp(
+                200,
+                [
+                    {"package": "com.netflix.ninja", "name": "Netflix"},
+                    {"package": "com.hulu.livingroomplus", "name": "Hulu"},
+                ],
+            )
+
+        def ws_connect(self, url: str, **kwargs: Any) -> _FakeWs:
+            return _FakeWs(list(ws_frames))
+
+    async def _run():
+        client = BridgeClient(
+            session=_FakeSession(),
+            host="192.168.1.95",
+            port=8099,
+            token="tok",
+            fingerprint="00" * 32,
+            device_id="tv-1",
+            device_name="Living Room TV",
+        )
+        client.app_names["com.example.stale"] = "Stale"
+        client._unresolved_app_names.add("com.example.missing")
+
+        hass = _make_hass({"remote.living_room_tv_native": "on"})
+        coord = _make_coordinator(hass, client)
+        mp = AndroidTVRemotePlusMediaPlayer(coord)
+        rem = AndroidTVRemotePlusRemote(coord)
+
+        snapshots: list[tuple[list[str], list[str], dict[str, str], set[str], str | None]] = []
+
+        def _capture():
+            snapshots.append(
+                (
+                    list(mp.source_list),
+                    list(rem.activity_list),
+                    dict(client.app_names),
+                    set(client._unresolved_app_names),
+                    client.state.get("state"),
+                )
+            )
+            if len(snapshots) == 2:
+                client._unresolved_app_names.add("com.example.later")
+
+        client.add_listener(_capture)
+        await client._connect_once()
+
+        assert snapshots[0] == (
+            [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "Netflix", "Hulu"],
+            [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "Netflix", "Hulu"],
+            {},
+            set(),
+            None,
+        )
+        assert snapshots[1][2] == {"com.hulu.livingroomplus": "Hulu"}
+        assert snapshots[1][4] == "playing"
+        assert snapshots[2] == (
+            [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "YouTube"],
+            [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "YouTube"],
+            {},
+            set(),
+            "playing",
+        )
+        assert snapshots[3][2] == {"com.example.newapp": "New App"}
+        assert snapshots[3][4] == "paused"
 
     asyncio.run(_run())
 

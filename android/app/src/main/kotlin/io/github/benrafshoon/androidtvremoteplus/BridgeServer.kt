@@ -72,8 +72,15 @@ class BridgeServer(
     }
 
     fun broadcastState(snapshot: BridgeSnapshot) {
+        broadcastText(snapshot.toJson().toString())
+    }
+
+    fun broadcastApps(apps: List<AppEntry>) {
+        broadcastText(JSONObject().put("apps", appsToJsonArray(apps)).toString())
+    }
+
+    private fun broadcastText(payload: String) {
         if (wsClients.isEmpty()) return
-        val payload = snapshot.toJson().toString()
         scope.launch {
             for (client in wsClients) {
                 if (!client.sendText(payload)) {
@@ -187,15 +194,7 @@ class BridgeServer(
             }
 
             request.method == "GET" && request.path == "/api/apps" -> {
-                val arr = JSONArray().apply {
-                    for (app in appsProvider()) {
-                        put(JSONObject().apply {
-                            put("package", app.packageName)
-                            put("name", app.name)
-                        })
-                    }
-                }
-                writeJsonResponse(output, 200, "OK", arr.toString())
+                writeJsonResponse(output, 200, "OK", appsToJsonArray(appsProvider()).toString())
             }
 
             request.method == "GET" && request.path == "/api/app_name" -> {
@@ -406,6 +405,15 @@ class BridgeServer(
         output.write(headers.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
         output.flush()
+    }
+
+    private fun appsToJsonArray(apps: List<AppEntry>): JSONArray = JSONArray().apply {
+        for (app in apps) {
+            put(JSONObject().apply {
+                put("package", app.packageName)
+                put("name", app.name)
+            })
+        }
     }
 
     companion object {
