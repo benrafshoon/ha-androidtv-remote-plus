@@ -134,7 +134,7 @@ def test_metadata_timing_volume_seek_and_screensaver_detection():
     assert mp.media_position == 701
     assert mp.volume_level == 0.35
     assert mp.is_volume_muted is False
-    assert mp.source_list == ["Netflix", "Peacock TV"]
+    assert mp.source_list == [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "Netflix", "Peacock TV"]
     assert MediaPlayerEntityFeature.SEEK in mp.supported_features
     assert MediaPlayerEntityFeature.TURN_ON in mp.supported_features
 
@@ -193,6 +193,67 @@ def test_select_source_prefers_bridge_then_falls_back_to_native_remote():
         },
         blocking=True,
     )
+
+
+def test_select_source_home_and_screensaver():
+    async def _run():
+        apps = [
+            {"package": "com.example.home", "name": ACTIVITY_HOME},
+            {"package": "com.netflix.ninja", "name": "Netflix"},
+        ]
+        client = _make_client(connected=True, state={"dreaming": False}, apps=apps)
+        tv_state = {"state": "on", "attrs": {"current_activity": "com.netflix.ninja"}}
+
+        async def _fake_service(domain, service, data, blocking=False):
+            if domain == "remote" and service == "turn_on":
+                tv_state["state"] = "on"
+                coord._handle_remote_state_change(
+                    SimpleNamespace(data={"new_state": SimpleNamespace(state="on")})
+                )
+
+        hass = SimpleNamespace(
+            states=SimpleNamespace(
+                get=lambda eid: SimpleNamespace(
+                    state=tv_state["state"], attributes=tv_state["attrs"]
+                )
+            ),
+            services=SimpleNamespace(async_call=AsyncMock(side_effect=_fake_service)),
+        )
+        coord = _make_coordinator(hass, client)
+        mp = AndroidTVRemotePlusMediaPlayer(coord)
+
+        assert mp.source_list == [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "Netflix"]
+
+        await mp.async_select_source(ACTIVITY_HOME)
+        hass.services.async_call.assert_awaited_once_with(
+            "remote",
+            "send_command",
+            {"entity_id": "remote.living_room_tv_native", "command": ["HOME"]},
+            blocking=True,
+        )
+
+        async def _start_dream(cmd):
+            client.state = {"dreaming": True}
+            coord._handle_bridge_update()
+            return True
+
+        client.async_send_command = AsyncMock(side_effect=_start_dream)
+        await mp.async_select_source(ACTIVITY_SCREENSAVER)
+        client.async_send_command.assert_awaited_once_with({"action": "start_screensaver"})
+
+        hass.services.async_call.reset_mock()
+        tv_state["state"] = "off"
+        await mp.async_select_source(ACTIVITY_HOME)
+        assert [c.args[:3] for c in hass.services.async_call.await_args_list] == [
+            ("remote", "turn_on", {"entity_id": "remote.living_room_tv_native"}),
+            (
+                "remote",
+                "send_command",
+                {"entity_id": "remote.living_room_tv_native", "command": ["HOME"]},
+            ),
+        ]
+
+    asyncio.run(_run())
 
 
 def test_remote_activities_passthrough_and_reverse_order_dismiss():
@@ -277,11 +338,11 @@ def test_remote_activities_passthrough_and_reverse_order_dismiss():
 
 
 def test_remote_turn_on_screensaver_event_driven_and_retry(monkeypatch):
-    from custom_components.androidtv_remote_plus import remote as remote_mod
+    from custom_components.androidtv_remote_plus import entity as entity_mod
 
-    monkeypatch.setattr(remote_mod, "WAKE_CONNECT_TIMEOUT", 0.1)
-    monkeypatch.setattr(remote_mod, "WAKE_SCREENSAVER_SETTLE_SECONDS", 0.005)
-    monkeypatch.setattr(remote_mod, "SCREENSAVER_VERIFY_TIMEOUT", 0.03)
+    monkeypatch.setattr(entity_mod, "WAKE_CONNECT_TIMEOUT", 0.1)
+    monkeypatch.setattr(entity_mod, "WAKE_SCREENSAVER_SETTLE_SECONDS", 0.005)
+    monkeypatch.setattr(entity_mod, "SCREENSAVER_VERIFY_TIMEOUT", 0.03)
 
     async def _run():
         client = _make_client(connected=False)

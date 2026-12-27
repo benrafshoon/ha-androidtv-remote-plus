@@ -134,7 +134,7 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
 
     @property
     def source_list(self) -> list[str]:
-        return [app["name"] for app in self._client.apps if app.get("name")]
+        return self._activity_list
 
     @property
     def media_title(self) -> str | None:
@@ -248,7 +248,7 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
         await self._client.async_send_command({"action": "volume_mute", "muted": mute})
 
     async def async_select_source(self, source: str) -> None:
-        await self._async_launch_package(self._resolve_name_to_package(source))
+        await self._async_select_activity(source)
 
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any

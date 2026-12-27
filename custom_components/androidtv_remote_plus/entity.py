@@ -16,6 +16,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from .client import BridgeClient
 from .const import (
     ACTIVITY_HOME,
+    ACTIVITY_SCREENSAVER,
     DEFAULT_SCREENSAVER_PACKAGES,
     DOMAIN,
     KNOWN_APP_NAMES,
@@ -25,6 +26,9 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 DISCONNECT_GRACE_SECONDS = 15.0
+WAKE_CONNECT_TIMEOUT = 10.0
+WAKE_SCREENSAVER_SETTLE_SECONDS = 0.75
+SCREENSAVER_VERIFY_TIMEOUT = 6.0
 
 
 class BridgeCoordinator:
@@ -239,6 +243,15 @@ class BridgeEntityMixin:
             self._native_activity_package in DEFAULT_SCREENSAVER_PACKAGES
         )
 
+    @property
+    def _activity_list(self) -> list[str]:
+        apps = [
+            app["name"]
+            for app in self._client.apps
+            if app.get("name") and app["name"] not in (ACTIVITY_HOME, ACTIVITY_SCREENSAVER)
+        ]
+        return [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, *apps]
+
     def _resolve_package_to_name(self, package_name: str | None) -> str | None:
         if not package_name:
             return None
@@ -253,12 +266,6 @@ class BridgeEntityMixin:
         if package_name in self._client.app_names:
             return self._client.app_names[package_name]
         return KNOWN_APP_NAMES.get(package_name, package_name)
-
-    def _resolve_name_to_package(self, name: str) -> str:
-        for app in self._client.apps:
-            if app.get("name") == name and app.get("package"):
-                return app["package"]
-        return name
 
     def _guard_not_self(self, target_entity_id: str) -> bool:
         if not target_entity_id or target_entity_id == getattr(self, "entity_id", None):
@@ -316,6 +323,89 @@ class BridgeEntityMixin:
                 launched = True
         if launched and dismiss_after and self._is_screensaver_active:
             await self._async_send_remote_command(["BACK"])
+
+    async def _async_wait_for(
+        self, predicate: Callable[[], bool], timeout: float
+    ) -> bool:
+        """Wait event-driven until predicate() returns True or timeout expires."""
+        if predicate():
+            return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not predicate():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return predicate()
+            event = self._coordinator.state_changed_event
+            try:
+                await asyncio.wait_for(event.wait(), timeout=remaining)
+            except TimeoutError:
+                return predicate()
+        return True
+
+    async def _async_wake_tv(self) -> bool:
+        """Wake TV if off and await power-on. Returns True if woken."""
+        if not self._coordinator.is_paired_power_off:
+            return False
+        await self._async_call_power("turn_on")
+        await self._async_wait_for(
+            lambda: self._coordinator.is_paired_power_on, WAKE_CONNECT_TIMEOUT
+        )
+        return True
+
+    async def _async_wake_and_wait_for_bridge(
+        self, settle_seconds: float = 0.0
+    ) -> bool:
+        """Wake TV if off and await bridge reconnect. Returns True if woken."""
+        woke = await self._async_wake_tv()
+        if not self._client.connected:
+            self._client.trigger_reconnect()
+            try:
+                await asyncio.wait_for(
+                    self._client.connected_event.wait(), timeout=WAKE_CONNECT_TIMEOUT
+                )
+            except TimeoutError:
+                pass
+        if woke and self._client.connected and settle_seconds > 0:
+            await asyncio.sleep(settle_seconds)
+        return woke
+
+    async def _async_select_activity(self, activity: str) -> None:
+        """Switch to Home, Screensaver, or an installed app."""
+        if activity == ACTIVITY_SCREENSAVER:
+            woke = await self._async_wake_and_wait_for_bridge(
+                settle_seconds=WAKE_SCREENSAVER_SETTLE_SECONDS
+            )
+            if not woke and self._is_screensaver_active:
+                return
+            await self._client.async_send_command({"action": "start_screensaver"})
+            await self._async_wait_for(
+                lambda: self._is_screensaver_active or self._coordinator.is_paired_power_off,
+                SCREENSAVER_VERIFY_TIMEOUT,
+            )
+            if (
+                not self._is_screensaver_active
+                and self._client.connected
+                and self._coordinator.is_paired_power_on
+                and self._native_activity_package in (None, *LAUNCHER_PACKAGES)
+            ):
+                await self._client.async_send_command({"action": "start_screensaver"})
+            return
+        if activity == ACTIVITY_HOME:
+            await self._async_wake_tv()
+            await self._async_send_remote_command(["HOME"])
+            return
+        if self._coordinator.is_paired_power_off:
+            await self._async_wake_and_wait_for_bridge()
+        package = next(
+            (
+                app["package"]
+                for app in self._client.apps
+                if app.get("name") == activity and app.get("package")
+            ),
+            activity,
+        )
+        await self._async_launch_package(package)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self._coordinator.add_listener(self.async_write_ha_state))
