@@ -6,7 +6,7 @@ Local push media state, metadata, artwork, volume, seeking, and screensaver cont
 
 - **`android/`** — Lightweight Android TV companion app (`io.github.benrafshoon.androidtvremoteplus`), hidden from the Leanback launcher (opened via **Settings → Apps** or `am start`). Runs a local pinned-TLS HTTPS + WebSocket server (`port 8099`) advertised over mDNS (`_atvremoteplus._tcp.`).
 - **`custom_components/androidtv_remote_plus/`** — Home Assistant custom integration exposing:
-  - A unified `media_player` entity (push `playing`/`paused`/`idle`/`off`, `app_name`, `media_title`, `media_artist`, Watch Next series/season/episode/poster enrichment, `PackageManager` app-icon WebP fallback, `media_duration`, `media_position`, `media_position_updated_at`, `volume_level`, `is_volume_muted`, `media_seek`, `fast_forward`/`rewind` services, and automatic `source_list` with `Home`, `Screensaver`, and installed apps).
+  - A unified `media_player` entity (push `playing`/`paused`/`idle`/`off`, `app_name`, `media_title`, `media_artist`, Watch Next series/season/episode/poster enrichment, `PackageManager` app-icon WebP fallback, `media_duration`, `media_position`, `media_position_updated_at`, `volume_level`, `is_volume_muted`, `media_seek`, `fast_forward`/`rewind` services, and automatic `source_list` with `Home`, `Screensaver`, and installed apps—with UI-configurable excluded sources).
   - A pass-through `remote` entity forwarding D-pad/power commands to `androidtv_remote` with friendly `activity_list` (`Home`, `Screensaver`, and installed apps) and `remote.turn_on(activity="Screensaver")` to launch Android TV Ambient Mode (`com.android.systemui/.Somnambulator`) without ADB.
 
 ## TV Permissions

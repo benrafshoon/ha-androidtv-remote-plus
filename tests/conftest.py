@@ -33,6 +33,35 @@ def install_stubs() -> None:
         aiohttp_mod.ClientWebSocketResponse = object
         sys.modules["aiohttp"] = aiohttp_mod
 
+    if "voluptuous" not in sys.modules:
+        vol_mod = types.ModuleType("voluptuous")
+
+        class _Marker:
+            def __init__(
+                self,
+                schema: Any,
+                default: Any = None,
+                description: dict[str, Any] | None = None,
+            ) -> None:
+                self.schema = schema
+                self.default = default
+                self.description = description
+
+        class Required(_Marker):
+            pass
+
+        class Optional(_Marker):
+            pass
+
+        class Schema:
+            def __init__(self, schema: dict[Any, Any]) -> None:
+                self.schema = schema
+
+        vol_mod.Required = Required
+        vol_mod.Optional = Optional
+        vol_mod.Schema = Schema
+        sys.modules["voluptuous"] = vol_mod
+
     if "homeassistant" in sys.modules:
         return
 
@@ -62,7 +91,44 @@ def install_stubs() -> None:
 
     ce_mod = types.ModuleType("homeassistant.config_entries")
     ce_mod.ConfigEntry = type("ConfigEntry", (), {"__class_getitem__": classmethod(lambda cls, _item: cls)})
+    ce_mod.ConfigFlowResult = dict[str, Any]
+
+    class _BaseFlow:
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+    class ConfigFlow(_BaseFlow):
+        def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
+            super().__init_subclass__(**kwargs)
+            cls.domain = domain
+
+    class OptionsFlow(_BaseFlow):
+        config_entry: Any = None
+
+    ce_mod.ConfigFlow = ConfigFlow
+    ce_mod.OptionsFlow = OptionsFlow
     sys.modules["homeassistant.config_entries"] = ce_mod
+
+    sel_mod = types.ModuleType("homeassistant.helpers.selector")
+
+    class SelectSelectorMode(StrEnum):
+        LIST = "list"
+        DROPDOWN = "dropdown"
+
+    class _Selector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+
+    sel_mod.EntitySelector = _Selector
+    sel_mod.EntitySelectorConfig = dict
+    sel_mod.SelectSelector = _Selector
+    sel_mod.SelectSelectorConfig = dict
+    sel_mod.SelectSelectorMode = SelectSelectorMode
+    sys.modules["homeassistant.helpers.selector"] = sel_mod
+    sys.modules["homeassistant.helpers"].selector = sel_mod
 
     aio_helper = types.ModuleType("homeassistant.helpers.aiohttp_client")
     aio_helper.async_get_clientsession = lambda hass: None

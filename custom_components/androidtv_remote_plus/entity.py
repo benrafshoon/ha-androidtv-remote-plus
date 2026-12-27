@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import logging
 from typing import Any
 
@@ -31,6 +31,14 @@ WAKE_SCREENSAVER_SETTLE_SECONDS = 0.75
 SCREENSAVER_VERIFY_TIMEOUT = 6.0
 
 
+def _normalize_excluded_sources(sources: Iterable[str] | None) -> frozenset[str]:
+    return frozenset(
+        s.strip().casefold()
+        for s in (sources or ())
+        if isinstance(s, str) and s.strip()
+    )
+
+
 class BridgeCoordinator:
     """Entry-scoped coordinator for bridge state, native remote tracking, and disconnect grace."""
 
@@ -39,10 +47,14 @@ class BridgeCoordinator:
         hass: HomeAssistant,
         client: BridgeClient,
         remote_entity: str,
+        excluded_sources: Iterable[str] | None = None,
     ) -> None:
         self.hass = hass
         self.client = client
         self.remote_entity = remote_entity
+        self.excluded_sources: frozenset[str] = _normalize_excluded_sources(
+            excluded_sources
+        )
         self.state_changed_event = asyncio.Event()
 
         self._listeners: set[Callable[[], None]] = set()
@@ -82,6 +94,21 @@ class BridgeCoordinator:
         """Register an entity listener notified on bridge or native remote changes."""
         self._listeners.add(cb)
         return lambda: self._listeners.discard(cb)
+
+    def set_excluded_sources(self, excluded_sources: Iterable[str] | None) -> None:
+        """Update excluded source names and notify entities."""
+        self.excluded_sources = _normalize_excluded_sources(excluded_sources)
+        self._notify()
+
+    @property
+    def all_activities(self) -> list[str]:
+        """Return all available activities/sources before exclusion filtering."""
+        apps = [
+            app["name"]
+            for app in self.client.apps
+            if app.get("name") and app["name"] not in (ACTIVITY_HOME, ACTIVITY_SCREENSAVER)
+        ]
+        return [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, *apps]
 
     def _notify(self) -> None:
         self.state_changed_event.set()
@@ -245,12 +272,15 @@ class BridgeEntityMixin:
 
     @property
     def _activity_list(self) -> list[str]:
-        apps = [
-            app["name"]
-            for app in self._client.apps
-            if app.get("name") and app["name"] not in (ACTIVITY_HOME, ACTIVITY_SCREENSAVER)
+        activities = self._coordinator.all_activities
+        excluded = self._coordinator.excluded_sources
+        if not excluded:
+            return activities
+        return [
+            name
+            for name in activities
+            if name.strip().casefold() not in excluded
         ]
-        return [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, *apps]
 
     def _resolve_package_to_name(self, package_name: str | None) -> str | None:
         if not package_name:

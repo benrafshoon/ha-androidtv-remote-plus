@@ -35,9 +35,14 @@
   "options": {
     "step": {
       "init": {
-        "title": "Linked Android TV Remote entity",
+        "title": "Options",
         "data": {
-          "remote_entity": "Android TV Remote entity"
+          "remote_entity": "Android TV Remote entity",
+          "excluded_sources": "Excluded sources"
+        },
+        "data_description": {
+          "remote_entity": "Delegates power, foreground app, and key commands to the Android TV Remote service.",
+          "excluded_sources": "Hidden from source and activity dropdowns."
         }
       }
     }

@@ -69,8 +69,9 @@ def _make_coordinator(
     hass: Any,
     client: Any,
     remote_entity: str = "remote.living_room_tv_native",
+    excluded_sources: list[str] | None = None,
 ) -> BridgeCoordinator:
-    return BridgeCoordinator(hass, client, remote_entity)
+    return BridgeCoordinator(hass, client, remote_entity, excluded_sources)
 
 
 def test_standby_keeps_entities_available():
@@ -898,3 +899,184 @@ def test_stale_background_paused_session_suppressed_by_foreground_activity():
         )
     )
     assert refreshes == [1]
+
+
+def test_excluded_sources_filters_dropdown_without_breaking_state_or_launch():
+    apps = [
+        {"package": "com.netflix.ninja", "name": "Netflix"},
+        {"package": "com.android.tv.settings", "name": "Settings"},
+        {"package": "com.android.vending", "name": "Play Store"},
+        {"package": "com.google.android.youtube.tv", "name": "YouTube"},
+    ]
+    client = _make_client(connected=True, state={"state": "idle"}, apps=apps)
+    hass = _make_hass(
+        {
+            "remote.living_room_tv_native": (
+                "on",
+                {"current_activity": "com.android.tv.settings"},
+            )
+        }
+    )
+    coord = _make_coordinator(
+        hass,
+        client,
+        excluded_sources=["  settings ", "PLAY STORE", ACTIVITY_SCREENSAVER],
+    )
+    mp = AndroidTVRemotePlusMediaPlayer(coord)
+    rem = AndroidTVRemotePlusRemote(coord)
+
+    assert coord.all_activities == [
+        ACTIVITY_HOME,
+        ACTIVITY_SCREENSAVER,
+        "Netflix",
+        "Settings",
+        "Play Store",
+        "YouTube",
+    ]
+    assert mp.source_list == [ACTIVITY_HOME, "Netflix", "YouTube"]
+    assert rem.activity_list == [ACTIVITY_HOME, "Netflix", "YouTube"]
+
+    # Active state and direct launch still work for excluded apps
+    assert mp.app_name == "Settings"
+    assert mp.source == "Settings"
+    assert rem.current_activity == "Settings"
+    asyncio.run(mp.async_select_source("Settings"))
+    client.async_send_command.assert_awaited_once_with(
+        {"action": "launch_app", "package": "com.android.tv.settings"},
+        await_ack=False,
+    )
+
+    # Updating exclusions in place notifies listeners and refreshes lists immediately
+    notified: list[int] = []
+    coord.add_listener(lambda: notified.append(1))
+    coord.set_excluded_sources([ACTIVITY_HOME, "YouTube"])
+    assert notified == [1]
+    assert mp.source_list == [ACTIVITY_SCREENSAVER, "Netflix", "Settings", "Play Store"]
+    assert rem.activity_list == [ACTIVITY_SCREENSAVER, "Netflix", "Settings", "Play Store"]
+
+
+def test_update_listener_applies_excluded_sources_in_place_and_reloads_on_remote_change():
+    from custom_components.androidtv_remote_plus import _async_update_listener
+    from custom_components.androidtv_remote_plus.const import (
+        CONF_EXCLUDED_SOURCES,
+        CONF_REMOTE_ENTITY,
+    )
+
+    apps = [
+        {"package": "com.netflix.ninja", "name": "Netflix"},
+        {"package": "com.android.tv.settings", "name": "Settings"},
+    ]
+    client = _make_client(connected=True, apps=apps)
+    hass = _make_hass({"remote.living_room_tv_native": "on"})
+    hass.config_entries = SimpleNamespace(async_reload=AsyncMock())
+    coord = _make_coordinator(hass, client)
+    mp = AndroidTVRemotePlusMediaPlayer(coord)
+
+    entry = SimpleNamespace(
+        entry_id="entry-1",
+        options={
+            CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+            CONF_EXCLUDED_SOURCES: ["Settings"],
+        },
+        runtime_data=coord,
+    )
+    asyncio.run(_async_update_listener(hass, entry))
+    hass.config_entries.async_reload.assert_not_awaited()
+    assert mp.source_list == [ACTIVITY_HOME, ACTIVITY_SCREENSAVER, "Netflix"]
+
+    entry.options = {
+        CONF_REMOTE_ENTITY: "remote.other_tv_native",
+        CONF_EXCLUDED_SOURCES: ["Settings"],
+    }
+    asyncio.run(_async_update_listener(hass, entry))
+    hass.config_entries.async_reload.assert_awaited_once_with("entry-1")
+
+
+def test_options_flow_lists_available_and_saved_excluded_sources():
+    from custom_components.androidtv_remote_plus.config_flow import (
+        AndroidTVRemotePlusOptionsFlow,
+    )
+    from custom_components.androidtv_remote_plus.const import (
+        CONF_EXCLUDED_SOURCES,
+        CONF_REMOTE_ENTITY,
+    )
+
+    apps = [
+        {"package": "com.netflix.ninja", "name": "Netflix"},
+        {"package": "com.android.tv.settings", "name": "Settings"},
+    ]
+    client = _make_client(connected=True, apps=apps)
+    hass = _make_hass({"remote.living_room_tv_native": "on"})
+    coord = _make_coordinator(hass, client, excluded_sources=["Settings", "Old App"])
+
+    flow = AndroidTVRemotePlusOptionsFlow()
+    flow.config_entry = SimpleNamespace(
+        options={
+            CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+            CONF_EXCLUDED_SOURCES: ["Settings", "Old App"],
+        },
+        runtime_data=coord,
+    )
+
+    form = asyncio.run(flow.async_step_init())
+    assert form["type"] == "form"
+    assert form["step_id"] == "init"
+    schema = form["data_schema"].schema
+    by_key = {marker.schema: (marker, selector) for marker, selector in schema.items()}
+    assert by_key[CONF_REMOTE_ENTITY][0].description == {
+        "suggested_value": "remote.living_room_tv_native"
+    }
+    excl_marker, excl_selector = by_key[CONF_EXCLUDED_SOURCES]
+    assert excl_marker.description == {"suggested_value": ["Settings", "Old App"]}
+    assert excl_selector.config["multiple"] is True
+    assert excl_selector.config["custom_value"] is True
+    assert excl_selector.config["options"] == [
+        ACTIVITY_HOME,
+        ACTIVITY_SCREENSAVER,
+        "Netflix",
+        "Settings",
+        "Old App",
+    ]
+
+    # Submitting cleans whitespace and deduplicates
+    created = asyncio.run(
+        flow.async_step_init(
+            {
+                CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+                CONF_EXCLUDED_SOURCES: [" Settings ", "", "Netflix", "Settings"],
+            }
+        )
+    )
+    assert created["type"] == "create_entry"
+    assert created["data"] == {
+        CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+        CONF_EXCLUDED_SOURCES: ["Settings", "Netflix"],
+    }
+
+    # Submitting without excluded_sources clears the exclusion list
+    cleared = asyncio.run(
+        flow.async_step_init({CONF_REMOTE_ENTITY: "remote.living_room_tv_native"})
+    )
+    assert cleared["data"] == {
+        CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+        CONF_EXCLUDED_SOURCES: [],
+    }
+
+    # Unloaded entry (no runtime_data) falls back to Home, Screensaver, and saved exclusions
+    flow_unloaded = AndroidTVRemotePlusOptionsFlow()
+    flow_unloaded.config_entry = SimpleNamespace(
+        options={
+            CONF_REMOTE_ENTITY: "remote.living_room_tv_native",
+            CONF_EXCLUDED_SOURCES: ["Settings"],
+        }
+    )
+    unloaded_form = asyncio.run(flow_unloaded.async_step_init())
+    unloaded_by_key = {
+        marker.schema: selector
+        for marker, selector in unloaded_form["data_schema"].schema.items()
+    }
+    assert unloaded_by_key[CONF_EXCLUDED_SOURCES].config["options"] == [
+        ACTIVITY_HOME,
+        ACTIVITY_SCREENSAVER,
+        "Settings",
+    ]

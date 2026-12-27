@@ -11,6 +11,7 @@ CONF_FINGERPRINT = "fingerprint"
 CONF_DEVICE_ID = "device_id"
 CONF_PAIRING_CODE = "code"
 CONF_REMOTE_ENTITY = "remote_entity"
+CONF_EXCLUDED_SOURCES = "excluded_sources"
 
 PLATFORMS = ["media_player", "remote"]
 

@@ -14,11 +14,20 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
+from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .client import BridgeAuthError, async_get_info, async_pair
 from .const import (
+    ACTIVITY_HOME,
+    ACTIVITY_SCREENSAVER,
     CONF_DEVICE_ID,
+    CONF_EXCLUDED_SOURCES,
     CONF_FINGERPRINT,
     CONF_HOST,
     CONF_PAIRING_CODE,
@@ -30,7 +39,15 @@ from .const import (
 )
 
 
-def _link_schema(current: dict[str, Any] | None = None) -> vol.Schema:
+def _clean_excluded_sources(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return list(
+        dict.fromkeys(s.strip() for s in raw if isinstance(s, str) and s.strip())
+    )
+
+
+def _remote_entity_field(current: dict[str, Any] | None = None) -> dict[Any, Any]:
     cur = current or {}
     key = (
         vol.Required(
@@ -40,13 +57,11 @@ def _link_schema(current: dict[str, Any] | None = None) -> vol.Schema:
         if CONF_REMOTE_ENTITY in cur
         else vol.Required(CONF_REMOTE_ENTITY)
     )
-    return vol.Schema(
-        {
-            key: EntitySelector(
-                EntitySelectorConfig(domain="remote", integration="androidtv_remote")
-            ),
-        }
-    )
+    return {
+        key: EntitySelector(
+            EntitySelectorConfig(domain="remote", integration="androidtv_remote")
+        )
+    }
 
 
 class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -173,7 +188,9 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
                 },
             )
 
-        return self.async_show_form(step_id="link", data_schema=_link_schema())
+        return self.async_show_form(
+            step_id="link", data_schema=vol.Schema(_remote_entity_field())
+        )
 
     @staticmethod
     @callback
@@ -182,7 +199,7 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AndroidTVRemotePlusOptionsFlow(OptionsFlow):
-    """Options flow for updating the linked androidtv_remote entity."""
+    """Options flow for updating the linked remote entity and excluded sources."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -192,10 +209,39 @@ class AndroidTVRemotePlusOptionsFlow(OptionsFlow):
                 title="",
                 data={
                     CONF_REMOTE_ENTITY: user_input[CONF_REMOTE_ENTITY],
+                    CONF_EXCLUDED_SOURCES: _clean_excluded_sources(
+                        user_input.get(CONF_EXCLUDED_SOURCES)
+                    ),
                 },
             )
 
+        cur = dict(self.config_entry.options)
+        current_excluded = _clean_excluded_sources(cur.get(CONF_EXCLUDED_SOURCES))
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        available_sources = (
+            coordinator.all_activities
+            if coordinator is not None
+            else [ACTIVITY_HOME, ACTIVITY_SCREENSAVER]
+        )
+        source_options = list(
+            dict.fromkeys([*available_sources, *current_excluded])
+        )
         return self.async_show_form(
             step_id="init",
-            data_schema=_link_schema(dict(self.config_entry.options)),
+            data_schema=vol.Schema(
+                {
+                    **_remote_entity_field(cur),
+                    vol.Optional(
+                        CONF_EXCLUDED_SOURCES,
+                        description={"suggested_value": current_excluded},
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=source_options,
+                            multiple=True,
+                            custom_value=True,
+                            mode=SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                }
+            ),
         )
