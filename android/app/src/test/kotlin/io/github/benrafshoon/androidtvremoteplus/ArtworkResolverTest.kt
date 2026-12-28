@@ -1,10 +1,26 @@
 package io.github.benrafshoon.androidtvremoteplus
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ArtworkResolverTest {
+    @Test
+    fun hasDescriptiveMetadataRequiresNonBlankTextField() {
+        assertFalse(ArtworkResolver.hasDescriptiveMetadata { null })
+        assertFalse(ArtworkResolver.hasDescriptiveMetadata { "" })
+        assertFalse(ArtworkResolver.hasDescriptiveMetadata { "   " })
+
+        for (key in ArtworkResolver.DESCRIPTIVE_TEXT_KEYS) {
+            assertTrue(
+                "Expected $key to count as descriptive metadata",
+                ArtworkResolver.hasDescriptiveMetadata { if (it == key) "Value" else "" }
+            )
+        }
+    }
+
     @Test
     fun fitWithinMaxSizePreservesNativeSizeUpToLimit() {
         assertEquals(192 to 192, ArtworkResolver.fitWithinMaxSize(192, 192))

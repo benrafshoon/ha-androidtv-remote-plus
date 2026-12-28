@@ -69,6 +69,14 @@ object ArtworkResolver {
         MediaMetadata.METADATA_KEY_ALBUM_ART_URI
     )
 
+    internal val DESCRIPTIVE_TEXT_KEYS = arrayOf(
+        MediaMetadata.METADATA_KEY_DISPLAY_TITLE,
+        MediaMetadata.METADATA_KEY_TITLE,
+        MediaMetadata.METADATA_KEY_ARTIST,
+        MediaMetadata.METADATA_KEY_ALBUM,
+        MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE
+    )
+
     sealed interface Source {
         object None : Source
         class EmbeddedBitmap(val bitmap: Bitmap) : Source
@@ -76,12 +84,15 @@ object ArtworkResolver {
         class AppIcon(val packageName: String) : Source
     }
 
+    internal fun hasDescriptiveMetadata(getText: (String) -> String?): Boolean =
+        DESCRIPTIVE_TEXT_KEYS.any { !getText(it).isNullOrBlank() }
+
     fun selectSource(
         metadata: MediaMetadata?,
         watchNextPosterUri: String?,
         packageName: String
     ): Source {
-        if (metadata != null) {
+        if (metadata != null && hasDescriptiveMetadata(metadata::getString)) {
             for (key in BITMAP_KEYS) {
                 val bitmap = metadata.getBitmap(key)
                 if (bitmap != null && !bitmap.isRecycled) {
