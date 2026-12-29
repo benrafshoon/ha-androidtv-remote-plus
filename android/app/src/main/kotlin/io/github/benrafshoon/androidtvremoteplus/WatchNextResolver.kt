@@ -10,7 +10,6 @@ object WatchNextResolver {
     val PREVIEW_URI: Uri by lazy { Uri.parse("content://android.media.tv/preview_program") }
 
     data class Row(
-        val packageName: String,
         val title: String?,
         val episodeTitle: String?,
         val season: String?,
@@ -18,16 +17,22 @@ object WatchNextResolver {
         val posterUri: String?,
         val durationMs: Long,
         val lastEngagementMs: Long,
-        val intentUri: String?
+        val intentUri: String?,
+        val isWatchNext: Boolean = true
     )
 
     fun queryForPackage(contentResolver: ContentResolver, packageName: String): List<Row> {
         if (packageName.isEmpty()) return emptyList()
-        val watchNext = queryUri(contentResolver, WATCH_NEXT_URI, packageName)
-        return watchNext.ifEmpty { queryUri(contentResolver, PREVIEW_URI, packageName) }
+        val watchNext = queryUri(contentResolver, WATCH_NEXT_URI, packageName, isWatchNext = true)
+        return watchNext.ifEmpty { queryUri(contentResolver, PREVIEW_URI, packageName, isWatchNext = false) }
     }
 
-    private fun queryUri(contentResolver: ContentResolver, uri: Uri, packageName: String): List<Row> {
+    private fun queryUri(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        packageName: String,
+        isWatchNext: Boolean
+    ): List<Row> {
         val projection = arrayOf(
             "package_name",
             "title",
@@ -56,7 +61,6 @@ object WatchNextResolver {
                     val pkg = cursor.str(iPkg) ?: continue
                     if (pkg != packageName) continue
                     rows += Row(
-                        packageName = pkg,
                         title = cursor.str(iTitle),
                         episodeTitle = cursor.str(iEpTitle),
                         season = cursor.str(iSeason),
@@ -64,7 +68,8 @@ object WatchNextResolver {
                         posterUri = cursor.str(iPoster),
                         durationMs = if (iDur >= 0 && !cursor.isNull(iDur)) cursor.getLong(iDur) else 0L,
                         lastEngagementMs = if (iEng >= 0 && !cursor.isNull(iEng)) cursor.getLong(iEng) else 0L,
-                        intentUri = cursor.str(iIntent)
+                        intentUri = cursor.str(iIntent),
+                        isWatchNext = isWatchNext
                     )
                 }
                 rows.sortedByDescending { it.lastEngagementMs }
@@ -93,7 +98,7 @@ object WatchNextResolver {
         if (durationMs != null && durationMs > 0L) {
             val tolerance = durationMs * 0.03
             rows.firstOrNull { row ->
-                row.durationMs > 0L && abs(row.durationMs - durationMs) <= tolerance
+                row.isWatchNext && row.durationMs > 0L && abs(row.durationMs - durationMs) <= tolerance
             }?.let { return it }
         }
 

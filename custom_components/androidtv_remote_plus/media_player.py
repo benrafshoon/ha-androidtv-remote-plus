@@ -205,22 +205,22 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
         await self._async_call_power("turn_off")
 
     async def async_media_play(self) -> None:
-        await self._client.async_send_command({"action": "play"})
+        await self._async_send_remote_command("MEDIA_PLAY")
 
     async def async_media_pause(self) -> None:
-        await self._client.async_send_command({"action": "pause"})
+        await self._async_send_remote_command("MEDIA_PAUSE")
 
     async def async_media_play_pause(self) -> None:
-        await self._client.async_send_command({"action": "play_pause"})
+        await self._async_send_remote_command("MEDIA_PLAY_PAUSE")
 
     async def async_media_stop(self) -> None:
-        await self._client.async_send_command({"action": "stop"})
+        await self._async_send_remote_command("MEDIA_STOP")
 
     async def async_media_next_track(self) -> None:
-        await self._client.async_send_command({"action": "next"})
+        await self._async_send_remote_command("MEDIA_NEXT")
 
     async def async_media_previous_track(self) -> None:
-        await self._client.async_send_command({"action": "previous"})
+        await self._async_send_remote_command("MEDIA_PREVIOUS")
 
     async def async_media_fast_forward(self) -> None:
         await self._async_send_remote_command("MEDIA_FAST_FORWARD")

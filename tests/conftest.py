@@ -79,8 +79,6 @@ def install_stubs() -> None:
     const_mod = types.ModuleType("homeassistant.const")
     const_mod.STATE_OFF = "off"
     const_mod.STATE_ON = "on"
-    const_mod.STATE_UNAVAILABLE = "unavailable"
-    const_mod.STATE_UNKNOWN = "unknown"
     sys.modules["homeassistant.const"] = const_mod
 
     core_mod = types.ModuleType("homeassistant.core")
@@ -115,7 +113,6 @@ def install_stubs() -> None:
     sel_mod = types.ModuleType("homeassistant.helpers.selector")
 
     class SelectSelectorMode(StrEnum):
-        LIST = "list"
         DROPDOWN = "dropdown"
 
     class _Selector:
@@ -154,7 +151,6 @@ def install_stubs() -> None:
 
     class IssueSeverity(StrEnum):
         WARNING = "warning"
-        ERROR = "error"
 
     ir_mod.IssueSeverity = IssueSeverity
     ir_mod.async_create_issue = lambda *args, **kwargs: None
@@ -221,8 +217,6 @@ def install_stubs() -> None:
     rem_mod = types.ModuleType("homeassistant.components.remote")
 
     class RemoteEntityFeature(IntFlag):
-        LEARN_COMMAND = 1
-        DELETE_COMMAND = 2
         ACTIVITY = 4
 
     class RemoteEntity:

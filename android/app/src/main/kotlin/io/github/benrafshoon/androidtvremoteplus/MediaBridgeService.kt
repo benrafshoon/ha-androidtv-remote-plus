@@ -14,6 +14,7 @@ import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -51,6 +52,7 @@ class MediaBridgeService : NotificationListenerService() {
     private var sessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
     private var artworkJob: Job? = null
+    private var metadataClearJob: Job? = null
     private var visibilityRecheckJob: Job? = null
     private var appsBroadcastJob: Job? = null
     @Volatile
@@ -109,6 +111,14 @@ class MediaBridgeService : NotificationListenerService() {
         }
     }
 
+    private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            if (activeController != null && currentSnapshot.state == PlaybackStatus.IDLE) {
+                refreshState()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         config = BridgeConfig(this)
@@ -120,15 +130,13 @@ class MediaBridgeService : NotificationListenerService() {
 
         val bridgeServer = BridgeServer(
             sslContext = tlsManager.sslContext,
-            fingerprint = tlsManager.fingerprint,
             config = config,
             deviceNameProvider = ::resolveDeviceName,
             snapshotProvider = { currentSnapshot },
             artworkProvider = { currentArtwork },
             appsProvider = ::queryLaunchableApps,
             appNameProvider = ::resolveInstalledAppName,
-            onCommand = ::handleCommand,
-            onPairedChanged = ::advertiseMdns
+            onCommand = ::handleCommand
         )
         bridgeServer.start()
         server = bridgeServer
@@ -152,6 +160,10 @@ class MediaBridgeService : NotificationListenerService() {
         registerExportedReceiver(packageReceiver, packageFilter)
 
         registerWatchNextObservers()
+        audioManager.registerAudioPlaybackCallback(
+            audioPlaybackCallback,
+            Handler(Looper.getMainLooper())
+        )
 
         activeInstance = this
     }
@@ -206,6 +218,10 @@ class MediaBridgeService : NotificationListenerService() {
             contentResolver.unregisterContentObserver(watchNextObserver)
         } catch (_: Exception) {
         }
+        try {
+            audioManager.unregisterAudioPlaybackCallback(audioPlaybackCallback)
+        } catch (_: Exception) {
+        }
         detachController()
         mdnsAdvertiser.stop()
         server?.stop()
@@ -221,10 +237,8 @@ class MediaBridgeService : NotificationListenerService() {
         connectedClients = server?.connectedClientCount ?: 0
     )
 
-    fun resetPairing(): String {
-        val code = config.resetPairing()
-        advertiseMdns()
-        return code
+    fun resetPairing() {
+        config.resetPairing()
     }
 
     fun ensureWatchNextObserver() {
@@ -238,7 +252,6 @@ class MediaBridgeService : NotificationListenerService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
         } else {
-            @Suppress("DEPRECATION")
             registerReceiver(receiver, filter)
         }
     }
@@ -276,8 +289,7 @@ class MediaBridgeService : NotificationListenerService() {
             port = port,
             deviceId = config.deviceId,
             deviceName = resolveDeviceName(),
-            fingerprint = tlsManager.fingerprint,
-            paired = config.isPaired
+            fingerprint = tlsManager.fingerprint
         )
     }
 
@@ -366,6 +378,8 @@ class MediaBridgeService : NotificationListenerService() {
     private fun detachController() {
         artworkJob?.cancel()
         artworkJob = null
+        metadataClearJob?.cancel()
+        metadataClearJob = null
         visibilityRecheckJob?.cancel()
         visibilityRecheckJob = null
         lastArtworkKey = null
@@ -397,11 +411,16 @@ class MediaBridgeService : NotificationListenerService() {
         return PlaybackMath.resolveAppVisibility(events, targetPackage)
     }
 
-    private fun refreshState(scheduleVisibilityRecheck: Boolean = true) {
+    private fun refreshState(
+        scheduleVisibilityRecheck: Boolean = true,
+        allowMetadataGrace: Boolean = true
+    ) {
         val controller = activeController
         val volume = readVolumeState()
 
         if (controller == null) {
+            metadataClearJob?.cancel()
+            metadataClearJob = null
             visibilityRecheckJob?.cancel()
             visibilityRecheckJob = null
             cachedWatchNextPackage = null
@@ -420,15 +439,33 @@ class MediaBridgeService : NotificationListenerService() {
         val packageName = controller.packageName.orEmpty()
         val appName = resolveInstalledAppName(packageName) ?: packageName.takeIf { it.isNotEmpty() }
         val pb = controller.playbackState
-        val status = pb?.let { PlaybackMath.mapPlaybackState(it.state) }
-            ?: currentSnapshot.state
         val metadata = controller.metadata
+        val positionMs = pb?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN && it >= 0L }
+        val positionUpdatedAt = if (positionMs != null) Instant.now().toString() else null
+        val previousAppStatus = if (packageName == currentSnapshot.appId) {
+            currentSnapshot.state
+        } else {
+            PlaybackStatus.IDLE
+        }
+        val rawStatus = pb?.let { PlaybackMath.mapPlaybackState(it.state) }
+            ?: previousAppStatus
+        val hasMediaAudio = if (
+            rawStatus == PlaybackStatus.PLAYING && previousAppStatus == PlaybackStatus.IDLE
+        ) {
+            hasActiveMediaAudio()
+        } else {
+            true
+        }
+        val status = PlaybackMath.normalizeStatus(
+            status = rawStatus,
+            hasMetadata = metadata != null,
+            previousStatus = previousAppStatus,
+            hasMediaAudio = hasMediaAudio
+        )
 
         val rawTitle = extractTitle(metadata)
         val artist = extractArtist(metadata)
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
-        val positionMs = pb?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN && it >= 0L }
-        val positionUpdatedAt = if (positionMs != null) Instant.now().toString() else null
 
         val watchNextRows = if (packageName == cachedWatchNextPackage) {
             cachedWatchNextRows
@@ -461,18 +498,44 @@ class MediaBridgeService : NotificationListenerService() {
                 )
             }
 
-        val artSource = ArtworkResolver.selectSource(metadata, matchedRow?.posterUri, packageName)
+        val artSource = if (status == PlaybackStatus.IDLE) {
+            ArtworkResolver.Source.None
+        } else {
+            ArtworkResolver.selectSource(
+                metadata = metadata,
+                watchNextPosterUri = matchedRow?.posterUri,
+                packageName = packageName
+            )
+        }
         val artKey = when (artSource) {
             ArtworkResolver.Source.None -> "none"
             is ArtworkResolver.Source.UriSource -> "uri:${artSource.uri}"
             is ArtworkResolver.Source.AppIcon -> "icon:${artSource.packageName}"
             is ArtworkResolver.Source.EmbeddedBitmap -> "bmp:$metadataVersion"
         }
-        val preservedArtHash = when {
-            artSource == ArtworkResolver.Source.None -> null
-            packageName == currentSnapshot.appId -> currentSnapshot.nowPlaying.artHash
-            else -> null
+        val deferBlankMetadata = allowMetadataGrace && PlaybackMath.shouldDeferBlankMetadata(
+            status = status,
+            sameApp = packageName == currentSnapshot.appId,
+            incomingTitle = title,
+            incomingArtist = artist,
+            incomingSeriesTitle = seriesTitle,
+            incomingDurationMs = durationMs,
+            hasIncomingArt = artSource != ArtworkResolver.Source.None,
+            previous = currentSnapshot.nowPlaying
+        )
+        if (deferBlankMetadata) {
+            if (metadataClearJob == null) {
+                metadataClearJob = scope.launch {
+                    delay(TRANSIENT_BLANK_METADATA_DELAY_MS)
+                    metadataClearJob = null
+                    refreshState(allowMetadataGrace = false)
+                }
+            }
+        } else {
+            metadataClearJob?.cancel()
+            metadataClearJob = null
         }
+
         val visibility = resolvePackageVisibility(packageName)
         if (visibility?.pendingStopCheck == true) {
             if (scheduleVisibilityRecheck) {
@@ -487,14 +550,27 @@ class MediaBridgeService : NotificationListenerService() {
             visibilityRecheckJob = null
         }
 
-        val snapshot = BridgeSnapshot(
-            state = status,
-            appId = packageName.takeIf { it.isNotEmpty() },
-            appName = appName,
-            dreaming = isDreaming,
-            hasNotification = hasActiveMediaNotification(controller.sessionToken),
-            appVisible = visibility?.visible,
-            nowPlaying = NowPlaying(
+        val prev = currentSnapshot.nowPlaying
+        val nowPlaying = if (deferBlankMetadata) {
+            NowPlaying(
+                title = prev.title,
+                artist = prev.artist,
+                seriesTitle = prev.seriesTitle,
+                season = prev.season,
+                episode = prev.episode,
+                durationMs = durationMs ?: prev.durationMs,
+                positionMs = positionMs,
+                positionUpdatedAt = positionUpdatedAt,
+                supportedActions = pb?.actions ?: 0L,
+                artHash = prev.artHash
+            )
+        } else {
+            val preservedArtHash = when {
+                artSource == ArtworkResolver.Source.None -> null
+                packageName == currentSnapshot.appId -> prev.artHash
+                else -> null
+            }
+            NowPlaying(
                 title = title,
                 artist = artist,
                 seriesTitle = seriesTitle,
@@ -503,25 +579,39 @@ class MediaBridgeService : NotificationListenerService() {
                 durationMs = durationMs,
                 positionMs = positionMs,
                 positionUpdatedAt = positionUpdatedAt,
-                playbackSpeed = pb?.playbackSpeed ?: 1.0f,
                 supportedActions = pb?.actions ?: 0L,
                 artHash = preservedArtHash
-            ),
+            )
+        }
+
+        val snapshot = BridgeSnapshot(
+            state = status,
+            appId = packageName.takeIf { it.isNotEmpty() },
+            appName = appName,
+            dreaming = isDreaming,
+            hasNotification = hasActiveMediaNotification(controller.sessionToken),
+            appVisible = visibility?.visible,
+            nowPlaying = nowPlaying,
             volume = volume,
             upNext = upNext
         )
         publishSnapshot(snapshot)
 
-        if (artKey != lastArtworkKey) {
+        if (!deferBlankMetadata && artKey != lastArtworkKey) {
             lastArtworkKey = artKey
             artworkJob?.cancel()
-            artworkJob = scope.launch {
-                val resolved = ArtworkResolver.resolve(this@MediaBridgeService, artSource)
-                currentArtwork = resolved
-                val updated = currentSnapshot.copy(
-                    nowPlaying = currentSnapshot.nowPlaying.copy(artHash = resolved.hash)
-                )
-                publishSnapshot(updated)
+            if (artSource == ArtworkResolver.Source.None) {
+                artworkJob = null
+                currentArtwork = ResolvedArtwork()
+            } else {
+                artworkJob = scope.launch {
+                    val resolved = ArtworkResolver.resolve(this@MediaBridgeService, artSource)
+                    currentArtwork = resolved
+                    val updated = currentSnapshot.copy(
+                        nowPlaying = currentSnapshot.nowPlaying.copy(artHash = resolved.hash)
+                    )
+                    publishSnapshot(updated)
+                }
             }
         }
     }
@@ -534,20 +624,11 @@ class MediaBridgeService : NotificationListenerService() {
 
     private fun handleCommand(cmd: JSONObject): Boolean {
         val action = cmd.optString("action", "")
-        val controls = activeController?.transportControls
 
         return when (action) {
-            "play" -> controls?.let { it.play(); true } ?: false
-            "pause" -> controls?.let { it.pause(); true } ?: false
-            "play_pause" -> controls?.let {
-                if (currentSnapshot.state == PlaybackStatus.PLAYING) it.pause() else it.play()
-                true
-            } ?: false
-            "stop" -> controls?.let { it.stop(); true } ?: false
-            "next" -> controls?.let { it.skipToNext(); true } ?: false
-            "previous" -> controls?.let { it.skipToPrevious(); true } ?: false
             "seek_to" -> {
                 val posMs = cmd.optLong("position_ms", -1L)
+                val controls = activeController?.transportControls
                 if (posMs < 0L || controls == null) false else {
                     controls.seekTo(posMs)
                     true
@@ -565,11 +646,7 @@ class MediaBridgeService : NotificationListenerService() {
             "volume_up" -> adjustVolume(AudioManager.ADJUST_RAISE)
             "volume_down" -> adjustVolume(AudioManager.ADJUST_LOWER)
             "volume_mute" -> adjustVolume(
-                when {
-                    !cmd.has("muted") -> AudioManager.ADJUST_TOGGLE_MUTE
-                    cmd.optBoolean("muted") -> AudioManager.ADJUST_MUTE
-                    else -> AudioManager.ADJUST_UNMUTE
-                }
+                if (cmd.optBoolean("muted")) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
             )
             "start_screensaver" -> launchComponent("com.android.systemui", "com.android.systemui.Somnambulator")
             "refresh_state" -> {
@@ -677,6 +754,12 @@ class MediaBridgeService : NotificationListenerService() {
         }
     }
 
+    private fun hasActiveMediaAudio(): Boolean =
+        audioManager.isMusicActive ||
+            audioManager.activePlaybackConfigurations.any {
+                it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+            }
+
     private fun readVolumeState(): VolumeState {
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -751,6 +834,7 @@ class MediaBridgeService : NotificationListenerService() {
 
         private const val USAGE_EVENTS_LOOKBACK_MS = 6L * 60L * 60L * 1000L
         private const val VISIBILITY_STOP_RECHECK_DELAY_MS = 2_500L
+        private const val TRANSIENT_BLANK_METADATA_DELAY_MS = 100L
         private const val APPS_BROADCAST_DEBOUNCE_MS = 500L
         internal const val PERMISSION_READ_TV_LISTINGS = "android.permission.READ_TV_LISTINGS"
 

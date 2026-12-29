@@ -154,7 +154,7 @@ class AndroidTVRemotePlusConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
             else:
                 self._token = str(result["token"])
-                self._device_id = str(result.get("id") or self._device_id)
+                self._device_id = str(result["id"])
                 await self.async_set_unique_id(self._device_id)
                 self._abort_if_unique_id_configured()
                 return await self.async_step_link()

@@ -18,7 +18,6 @@ data class NowPlaying(
     val durationMs: Long? = null,
     val positionMs: Long? = null,
     val positionUpdatedAt: String? = null,
-    val playbackSpeed: Float = 1.0f,
     val supportedActions: Long = 0L,
     val artHash: String? = null
 )
@@ -70,7 +69,6 @@ data class BridgeSnapshot(
             put("duration_ms", nowPlaying.durationMs ?: JSONObject.NULL)
             put("position_ms", nowPlaying.positionMs ?: JSONObject.NULL)
             put("position_updated_at", nowPlaying.positionUpdatedAt ?: JSONObject.NULL)
-            put("playback_speed", nowPlaying.playbackSpeed.toDouble())
             put("supported_actions", nowPlaying.supportedActions)
             put("art_hash", nowPlaying.artHash ?: JSONObject.NULL)
         })
@@ -150,6 +148,23 @@ object PlaybackMath {
     }
 
     /**
+     * Treats a paused session with no MediaMetadata (such as Apple TV's home screen
+     * before or after a hero preview) as IDLE, and holds IDLE -> PLAYING until media audio
+     * is active so ghost STATE_PLAYING sessions without audio cannot enter PLAYING.
+     */
+    fun normalizeStatus(
+        status: PlaybackStatus,
+        hasMetadata: Boolean,
+        previousStatus: PlaybackStatus,
+        hasMediaAudio: Boolean
+    ): PlaybackStatus = when {
+        status == PlaybackStatus.PAUSED && !hasMetadata -> PlaybackStatus.IDLE
+        status == PlaybackStatus.PLAYING && previousStatus == PlaybackStatus.IDLE && !hasMediaAudio ->
+            PlaybackStatus.IDLE
+        else -> status
+    }
+
+    /**
      * Selects the best MediaSession index without falling back to stale paused background apps
      * when the current session (e.g., Google Cast) transiently buffers or pauses during track switches.
      */
@@ -182,6 +197,27 @@ object PlaybackMath {
         }
 
         return bestPausedIndex ?: 0
+    }
+
+    fun shouldDeferBlankMetadata(
+        status: PlaybackStatus,
+        sameApp: Boolean,
+        incomingTitle: String?,
+        incomingArtist: String?,
+        incomingSeriesTitle: String?,
+        incomingDurationMs: Long?,
+        hasIncomingArt: Boolean,
+        previous: NowPlaying
+    ): Boolean {
+        if (status == PlaybackStatus.IDLE || !sameApp) return false
+        if (incomingTitle != null || incomingArtist != null || incomingSeriesTitle != null || hasIncomingArt) {
+            return false
+        }
+        return previous.title != null ||
+            previous.artist != null ||
+            previous.seriesTitle != null ||
+            previous.artHash != null ||
+            (incomingDurationMs == null && previous.durationMs != null)
     }
 
     /**

@@ -1,6 +1,5 @@
 package io.github.benrafshoon.androidtvremoteplus
 
-import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,15 +19,13 @@ import javax.net.ssl.SSLServerSocket
 
 class BridgeServer(
     private val sslContext: SSLContext,
-    private val fingerprint: String,
     private val config: BridgeConfig,
     private val deviceNameProvider: () -> String,
     private val snapshotProvider: () -> BridgeSnapshot,
     private val artworkProvider: () -> ResolvedArtwork,
     private val appsProvider: () -> List<AppEntry>,
     private val appNameProvider: (String) -> String?,
-    private val onCommand: (JSONObject) -> Boolean,
-    private val onPairedChanged: () -> Unit
+    private val onCommand: (JSONObject) -> Boolean
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wsClients = CopyOnWriteArraySet<WsClient>()
@@ -41,8 +38,8 @@ class BridgeServer(
     val connectedClientCount: Int
         get() = wsClients.size
 
-    fun start(preferredPort: Int = DEFAULT_PORT): Int {
-        val socket = bindServerSocket(preferredPort)
+    fun start() {
+        val socket = bindServerSocket()
         serverSocket = socket
         boundPort = socket.localPort
 
@@ -56,7 +53,6 @@ class BridgeServer(
                 scope.launch { handleConnection(client) }
             }
         }
-        return boundPort
     }
 
     fun stop() {
@@ -91,9 +87,9 @@ class BridgeServer(
         }
     }
 
-    private fun bindServerSocket(preferredPort: Int): SSLServerSocket {
+    private fun bindServerSocket(): SSLServerSocket {
         val factory = sslContext.serverSocketFactory
-        for (port in preferredPort..(preferredPort + 10)) {
+        for (port in DEFAULT_PORT..(DEFAULT_PORT + 10)) {
             try {
                 val socket = factory.createServerSocket(port) as SSLServerSocket
                 socket.reuseAddress = true
@@ -148,11 +144,6 @@ class BridgeServer(
                 val info = JSONObject().apply {
                     put("id", config.deviceId)
                     put("name", deviceNameProvider())
-                    put("manufacturer", Build.MANUFACTURER)
-                    put("model", Build.MODEL)
-                    put("api_version", API_VERSION)
-                    put("paired", config.isPaired)
-                    put("fingerprint", fingerprint)
                 }
                 writeJsonResponse(output, 200, "OK", info.toString())
             }
@@ -167,7 +158,6 @@ class BridgeServer(
                 if (token == null) {
                     writeJsonResponse(output, 403, "Forbidden", """{"error":"invalid_code"}""")
                 } else {
-                    onPairedChanged()
                     val body = JSONObject().apply {
                         put("token", token)
                         put("id", config.deviceId)
@@ -178,10 +168,6 @@ class BridgeServer(
 
             !config.isAuthorized(extractToken(request)) -> {
                 writeJsonResponse(output, 401, "Unauthorized", """{"error":"unauthorized"}""")
-            }
-
-            request.method == "GET" && request.path == "/api/state" -> {
-                writeJsonResponse(output, 200, "OK", snapshotProvider().toJson().toString())
             }
 
             request.method == "POST" && request.path == "/api/command" -> {
@@ -204,7 +190,6 @@ class BridgeServer(
                     writeJsonResponse(output, 404, "Not Found", """{"error":"not_found"}""")
                 } else {
                     val body = JSONObject().apply {
-                        put("package", pkg)
                         put("name", name)
                     }
                     writeJsonResponse(output, 200, "OK", body.toString())
@@ -276,7 +261,7 @@ class BridgeServer(
         if (auth != null && auth.startsWith("Bearer ", ignoreCase = true)) {
             return auth.substring(7).trim()
         }
-        return request.queryParams["token"]
+        return null
     }
 
     private class WsClient(
@@ -418,7 +403,6 @@ class BridgeServer(
 
     companion object {
         const val DEFAULT_PORT = 8099
-        private const val API_VERSION = 1
         private const val HTTP_READ_TIMEOUT_MS = 10_000
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 64 * 1024

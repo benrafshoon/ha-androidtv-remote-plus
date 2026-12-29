@@ -66,7 +66,7 @@ async def async_get_info(
     ) as resp:
         resp.raise_for_status()
         data = await resp.json()
-        data.setdefault("fingerprint", fp)
+        data["fingerprint"] = fp
         return data
 
 

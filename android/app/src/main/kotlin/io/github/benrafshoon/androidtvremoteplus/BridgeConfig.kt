@@ -29,10 +29,9 @@ class BridgeConfig(context: Context) {
     val isPaired: Boolean
         get() = bearerToken != null
 
-    fun resetPairing(): String {
+    fun resetPairing() {
         bearerToken = null
         pairingCode = generatePairingCode()
-        return pairingCode
     }
 
     fun pairWithCode(submittedCode: String): String? {
@@ -60,7 +59,7 @@ class BridgeConfig(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_TOKEN = "bearer_token"
 
-        internal fun constantTimeEquals(a: String, b: String): Boolean =
+        private fun constantTimeEquals(a: String, b: String): Boolean =
             MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
     }
 }

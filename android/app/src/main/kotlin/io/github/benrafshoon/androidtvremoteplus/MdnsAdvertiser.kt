@@ -12,8 +12,7 @@ class MdnsAdvertiser(context: Context) {
         port: Int,
         deviceId: String,
         deviceName: String,
-        fingerprint: String,
-        paired: Boolean
+        fingerprint: String
     ) {
         stop()
         val manager = nsdManager ?: return
@@ -23,9 +22,7 @@ class MdnsAdvertiser(context: Context) {
             this.port = port
             setAttribute("id", deviceId)
             setAttribute("name", deviceName)
-            setAttribute("ver", BuildConfig.VERSION_NAME)
             setAttribute("fp", fingerprint)
-            setAttribute("paired", if (paired) "1" else "0")
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) = Unit

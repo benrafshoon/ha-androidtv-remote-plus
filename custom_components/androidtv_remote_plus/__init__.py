@@ -15,7 +15,6 @@ from .const import (
     CONF_PORT,
     CONF_REMOTE_ENTITY,
     CONF_TOKEN,
-    DEFAULT_PORT,
     PLATFORMS,
 )
 from .entity import BridgeCoordinator
@@ -30,7 +29,7 @@ async def async_setup_entry(
     client = BridgeClient(
         session=async_get_clientsession(hass),
         host=entry.data[CONF_HOST],
-        port=entry.data.get(CONF_PORT, DEFAULT_PORT),
+        port=entry.data[CONF_PORT],
         token=entry.data[CONF_TOKEN],
         fingerprint=entry.data[CONF_FINGERPRINT],
         device_id=entry.data[CONF_DEVICE_ID],

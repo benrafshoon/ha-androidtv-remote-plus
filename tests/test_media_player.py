@@ -168,7 +168,7 @@ def test_metadata_timing_volume_seek_and_screensaver_detection():
     assert mp.app_name == ACTIVITY_SCREENSAVER
 
 
-def test_select_source_prefers_bridge_then_falls_back_to_native_remote():
+def test_select_source_launches_via_bridge():
     apps = [{"package": "com.netflix.ninja", "name": "Netflix"}]
     client = _make_client(connected=True, apps=apps)
     hass = _make_hass({"remote.living_room_tv_native": "on"})
@@ -181,19 +181,6 @@ def test_select_source_prefers_bridge_then_falls_back_to_native_remote():
         await_ack=False,
     )
     hass.services.async_call.assert_not_awaited()
-
-    client.connected = False
-    client.connected_event.clear()
-    asyncio.run(mp.async_select_source("Netflix"))
-    hass.services.async_call.assert_awaited_once_with(
-        "remote",
-        "turn_on",
-        {
-            "entity_id": "remote.living_room_tv_native",
-            "activity": "com.netflix.ninja",
-        },
-        blocking=True,
-    )
 
 
 def test_select_source_home_and_screensaver():
@@ -418,27 +405,34 @@ def test_remote_guards_against_self_reference():
     hass.services.async_call.assert_not_awaited()
 
 
-def test_fast_forward_and_rewind_delegate_to_native_remote():
+def test_transport_controls_delegate_to_native_remote():
     client = _make_client(connected=True)
     hass = _make_hass({"remote.living_room_tv_native": "on"})
     coord = _make_coordinator(hass, client)
     mp = AndroidTVRemotePlusMediaPlayer(coord)
 
-    asyncio.run(mp.async_media_fast_forward())
-    asyncio.run(mp.async_media_rewind())
-    assert hass.services.async_call.await_count == 2
-    hass.services.async_call.assert_any_await(
-        "remote",
-        "send_command",
-        {"entity_id": "remote.living_room_tv_native", "command": "MEDIA_FAST_FORWARD"},
-        blocking=True,
-    )
-    hass.services.async_call.assert_any_await(
-        "remote",
-        "send_command",
-        {"entity_id": "remote.living_room_tv_native", "command": "MEDIA_REWIND"},
-        blocking=True,
-    )
+    calls = [
+        (mp.async_media_play, "MEDIA_PLAY"),
+        (mp.async_media_pause, "MEDIA_PAUSE"),
+        (mp.async_media_play_pause, "MEDIA_PLAY_PAUSE"),
+        (mp.async_media_stop, "MEDIA_STOP"),
+        (mp.async_media_next_track, "MEDIA_NEXT"),
+        (mp.async_media_previous_track, "MEDIA_PREVIOUS"),
+        (mp.async_media_fast_forward, "MEDIA_FAST_FORWARD"),
+        (mp.async_media_rewind, "MEDIA_REWIND"),
+    ]
+    for method, _ in calls:
+        asyncio.run(method())
+
+    assert [c.args[:3] for c in hass.services.async_call.await_args_list] == [
+        (
+            "remote",
+            "send_command",
+            {"entity_id": "remote.living_room_tv_native", "command": keycode},
+        )
+        for _, keycode in calls
+    ]
+    client.async_send_command.assert_not_awaited()
 
 
 def test_disconnect_grace_availability_and_repair_issue(monkeypatch):
@@ -587,7 +581,7 @@ def test_client_ensure_app_name_fetches_caches_and_deduplicates():
         def get(self, url: str, **kwargs: Any) -> _FakeHttpResp:
             calls.append(url)
             if "com.vt.tv.input" in url:
-                return _FakeHttpResp(200, {"package": "com.vt.tv.input", "name": "Inputs"})
+                return _FakeHttpResp(200, {"name": "Inputs"})
             return _FakeHttpResp(404, {"error": "not_found"})
 
     async def _run():

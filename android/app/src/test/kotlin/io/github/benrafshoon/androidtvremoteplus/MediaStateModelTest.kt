@@ -118,6 +118,170 @@ class MediaStateModelTest {
     }
 
     @Test
+    fun shouldDeferBlankMetadataOnlyForTransientSameAppActiveClears() {
+        val prevWithTitle = NowPlaying(title = "Video A", durationMs = 1_121_000L, artHash = "abc123")
+        val prevDurationOnly = NowPlaying(durationMs = 1_121_000L)
+        val prevEmpty = NowPlaying()
+
+        // Transient null metadata dropping duration/title while playing same app -> defer
+        assertEquals(
+            true,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = null,
+                hasIncomingArt = false,
+                previous = prevDurationOnly
+            )
+        )
+        assertEquals(
+            true,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = 500_000L,
+                hasIncomingArt = false,
+                previous = prevWithTitle
+            )
+        )
+
+        // Already blank with unchanged duration -> do not defer
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = 1_121_000L,
+                hasIncomingArt = false,
+                previous = prevDurationOnly
+            )
+        )
+        // Idle, different app, incoming title, or nothing previously set -> do not defer
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.IDLE,
+                sameApp = true,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = null,
+                hasIncomingArt = false,
+                previous = prevWithTitle
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = false,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = null,
+                hasIncomingArt = false,
+                previous = prevWithTitle
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingTitle = "Video B",
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = 1_121_000L,
+                hasIncomingArt = false,
+                previous = prevWithTitle
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferBlankMetadata(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingTitle = null,
+                incomingArtist = null,
+                incomingSeriesTitle = null,
+                incomingDurationMs = null,
+                hasIncomingArt = false,
+                previous = prevEmpty
+            )
+        )
+    }
+
+    @Test
+    fun normalizeStatusHandlesEmptyPausedAndIdleToPlayingAudioGate() {
+        assertEquals(
+            PlaybackStatus.IDLE,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PAUSED,
+                hasMetadata = false,
+                previousStatus = PlaybackStatus.PLAYING,
+                hasMediaAudio = false
+            )
+        )
+        assertEquals(
+            PlaybackStatus.PAUSED,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PAUSED,
+                hasMetadata = true,
+                previousStatus = PlaybackStatus.PLAYING,
+                hasMediaAudio = false
+            )
+        )
+        // IDLE -> PLAYING without active media audio stays IDLE (ghost STATE_PLAYING)
+        assertEquals(
+            PlaybackStatus.IDLE,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = true,
+                previousStatus = PlaybackStatus.IDLE,
+                hasMediaAudio = false
+            )
+        )
+        // IDLE -> PLAYING with active media audio promotes to PLAYING
+        assertEquals(
+            PlaybackStatus.PLAYING,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = false,
+                previousStatus = PlaybackStatus.IDLE,
+                hasMediaAudio = true
+            )
+        )
+        // Already PLAYING or PAUSED -> PLAYING does not drop to IDLE on seek/buffer audio gaps
+        assertEquals(
+            PlaybackStatus.PLAYING,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = true,
+                previousStatus = PlaybackStatus.PLAYING,
+                hasMediaAudio = false
+            )
+        )
+        assertEquals(
+            PlaybackStatus.PLAYING,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = true,
+                previousStatus = PlaybackStatus.PAUSED,
+                hasMediaAudio = false
+            )
+        )
+    }
+
+    @Test
     fun resolveAppVisibilityDistinguishesTranslucentOverlaysFromOpaqueScreens() {
         val quickSettingsOverTubi = listOf(
             UsageActivityEvent(1, "com.tubitv", "com.tubitv.activities.MainActivity"),

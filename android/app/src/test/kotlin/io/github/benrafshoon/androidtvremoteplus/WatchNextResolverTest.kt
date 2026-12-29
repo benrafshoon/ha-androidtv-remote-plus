@@ -7,7 +7,6 @@ import org.junit.Test
 class WatchNextResolverTest {
     private val rows = listOf(
         WatchNextResolver.Row(
-            packageName = "com.peacocktv.peacockandroid",
             title = "That '70s Show",
             episodeTitle = "Fez Dates Donna",
             season = "2",
@@ -18,7 +17,6 @@ class WatchNextResolverTest {
             intentUri = "intent://peacock/1"
         ),
         WatchNextResolver.Row(
-            packageName = "com.peacocktv.peacockandroid",
             title = "The Office",
             episodeTitle = "Dinner Party",
             season = "4",
@@ -47,5 +45,28 @@ class WatchNextResolverTest {
     fun rejectsStaleRowsWhenNeitherTitleNorDurationMatches() {
         val match = WatchNextResolver.matchRow(rows, "Brand New Movie", 5_400_000L)
         assertNull(match)
+    }
+
+    @Test
+    fun doesNotDurationMatchPreviewRecommendationRows() {
+        val previewRows = listOf(
+            WatchNextResolver.Row(
+                title = "ARIA VEGA, Beéle - COMPA COLETO",
+                episodeTitle = null,
+                season = null,
+                episode = null,
+                posterUri = "https://example.com/aria.jpg",
+                durationMs = 240_000L,
+                lastEngagementMs = 0L,
+                intentUri = "intent://youtube/1",
+                isWatchNext = false
+            )
+        )
+        assertNull(WatchNextResolver.matchRow(previewRows, null, 242_000L))
+        assertNull(WatchNextResolver.matchRow(previewRows, "Monty Python Philosophy Football", 242_000L))
+        assertEquals(
+            "ARIA VEGA, Beéle - COMPA COLETO",
+            WatchNextResolver.matchRow(previewRows, "aria vega, beéle - compa coleto", 242_000L)?.title
+        )
     }
 }

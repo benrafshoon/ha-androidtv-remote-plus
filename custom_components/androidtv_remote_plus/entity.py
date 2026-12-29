@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 import logging
 from typing import Any
 
-from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -219,7 +219,7 @@ class BridgeCoordinator:
         self._sync_disconnect_monitor()
         self._ensure_native_app_name()
         self._notify()
-        data = event.data if hasattr(event, "data") else {}
+        data = event.data
         new_state = data.get("new_state")
         if (
             new_state is not None
@@ -330,27 +330,12 @@ class BridgeEntityMixin:
         )
 
     async def _async_launch_package(self, package_name: str) -> None:
-        """Launch installed apps on-device first when connected; fall back to androidtv_remote."""
+        """Launch installed apps on-device via the local TV bridge."""
         dismiss_after = self._is_screensaver_active
-        launched = False
-        if self._client.connected:
-            launched = await self._client.async_send_command(
-                {"action": "launch_app", "package": package_name},
-                await_ack=dismiss_after,
-            )
-        if not launched:
-            target = self._coordinator.remote_entity
-            if not self._guard_not_self(target):
-                return
-            st = self._coordinator.native_remote_state()
-            if st is not None and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-                await self._coordinator.hass.services.async_call(
-                    "remote",
-                    "turn_on",
-                    {"entity_id": target, "activity": package_name},
-                    blocking=True,
-                )
-                launched = True
+        launched = await self._client.async_send_command(
+            {"action": "launch_app", "package": package_name},
+            await_ack=dismiss_after,
+        )
         if launched and dismiss_after and self._is_screensaver_active:
             await self._async_send_remote_command(["BACK"])
 
