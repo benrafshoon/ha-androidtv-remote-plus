@@ -171,6 +171,7 @@ class BridgeClient:
             self._refresh_task = None
         self.connected = False
         self.connected_event.clear()
+        self.state = {}
 
     def trigger_reconnect(self) -> None:
         """Interrupt reconnect backoff sleep so the client retries immediately."""
@@ -207,7 +208,6 @@ class BridgeClient:
             if self.connected:
                 self.connected = False
                 self.connected_event.clear()
-                self.state = {}
                 self._notify()
             if self._stopped:
                 break

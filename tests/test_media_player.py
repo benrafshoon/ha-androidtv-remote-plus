@@ -482,24 +482,54 @@ def test_disconnect_grace_availability_and_repair_issue(monkeypatch):
 
         client.connected = True
         client.connected_event.set()
+        client.state = {
+            "state": "playing",
+            "now_playing": {"title": "Episode 1"},
+            "volume": {"level": 0.25, "muted": True},
+        }
         coord._handle_bridge_update()
         assert mp.available is True
         assert rem.available is True
         assert deleted == [("androidtv_remote_plus", "bridge_disconnected_tv-1")]
 
+        # Disconnect while TV is on: preserve state through grace, then clear on power-off
         client.connected = False
         client.connected_event.clear()
         coord._handle_bridge_update()
         assert mp.available is True
         assert rem.available is True
+        assert mp.state == MediaPlayerState.PLAYING
+        assert mp.is_volume_muted is True
+        assert mp.volume_level == 0.25
+        assert mp.media_title == "Episode 1"
         coord.hass = hass_off
         coord._handle_remote_state_change(
             SimpleNamespace(data={"new_state": SimpleNamespace(state="off")})
         )
+        assert client.state == {}
+        assert mp.state == MediaPlayerState.OFF
+        assert mp.is_volume_muted is None
+        assert mp.volume_level is None
+        assert mp.media_title is None
         await asyncio.sleep(0.04)
         assert mp.available is True
         assert rem.available is True
         assert len(created) == 1
+
+        # Disconnect while TV stays on: clear cached state when grace expires
+        client.connected = True
+        client.connected_event.set()
+        client.state = {"state": "playing", "volume": {"level": 0.25, "muted": True}}
+        coord.hass = _make_hass({"remote.living_room_tv_native": "on"})
+        coord._handle_bridge_update()
+        client.connected = False
+        client.connected_event.clear()
+        coord._handle_bridge_update()
+        assert mp.is_volume_muted is True
+        await asyncio.sleep(0.04)
+        assert mp.available is False
+        assert client.state == {}
+        assert mp.is_volume_muted is None
 
     asyncio.run(_run())
 
@@ -1069,3 +1099,57 @@ def test_options_flow_lists_available_and_saved_excluded_sources():
         ACTIVITY_SCREENSAVER,
         "Settings",
     ]
+
+
+def test_client_run_loop_preserves_state_on_disconnect_and_clears_on_stop(monkeypatch):
+    import aiohttp
+
+    from custom_components.androidtv_remote_plus import client as client_mod
+    from custom_components.androidtv_remote_plus.client import BridgeClient
+
+    monkeypatch.setattr(client_mod, "RECONNECT_BASE_DELAY", 60.0)
+    snapshot = {"state": "playing", "volume": {"level": 0.25, "muted": True}}
+
+    class _FakeWs:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, json=lambda: dict(snapshot))
+            yield SimpleNamespace(type=aiohttp.WSMsgType.CLOSE)
+
+    class _FakeSession:
+        def get(self, url: str, **kwargs: Any) -> _FakeHttpResp:
+            return _FakeHttpResp(200, [])
+
+        def ws_connect(self, url: str, **kwargs: Any) -> _FakeWs:
+            return _FakeWs()
+
+    async def _run():
+        client = BridgeClient(
+            session=_FakeSession(),
+            host="192.168.1.95",
+            port=8099,
+            token="tok",
+            fingerprint="00" * 32,
+            device_id="tv-1",
+            device_name="Living Room TV",
+        )
+        disconnected = asyncio.Event()
+        client.add_listener(lambda: disconnected.set() if not client.connected else None)
+        client.start()
+        try:
+            await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+            assert client.connected is False
+            assert client.state == snapshot
+        finally:
+            await client.async_stop()
+        assert client.state == {}
+
+    asyncio.run(_run())

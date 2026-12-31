@@ -177,6 +177,7 @@ class BridgeCoordinator:
         else:
             self._cancel_disconnect_monitor()
             self._disconnect_grace_expired = False
+            self.client.state = {}
 
     async def _async_disconnect_grace_timeout(self) -> None:
         try:
@@ -186,6 +187,7 @@ class BridgeCoordinator:
         if self.client.connected or not self.is_paired_power_on:
             return
         self._disconnect_grace_expired = True
+        self.client.state = {}
         _LOGGER.warning(
             "%s is on but Android TV Remote Plus bridge at %s:%s is disconnected",
             self.client.device_name,
