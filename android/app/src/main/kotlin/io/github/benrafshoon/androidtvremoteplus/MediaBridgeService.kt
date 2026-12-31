@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -57,6 +58,7 @@ class MediaBridgeService : NotificationListenerService() {
     @Volatile
     private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
+    private var lastPositionElapsedMs: Long? = null
     private var metadataVersion: Long = 0L
     private var isDreaming: Boolean = false
 
@@ -399,12 +401,8 @@ class MediaBridgeService : NotificationListenerService() {
         val pb = controller.playbackState
         val metadata = controller.metadata
         val positionMs = pb?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN && it >= 0L }
-        val positionUpdatedAt = if (positionMs != null) Instant.now().toString() else null
-        val previousAppStatus = if (packageName == currentSnapshot.appId) {
-            currentSnapshot.state
-        } else {
-            PlaybackStatus.IDLE
-        }
+        val sameApp = packageName == currentSnapshot.appId
+        val previousAppStatus = if (sameApp) currentSnapshot.state else PlaybackStatus.IDLE
         val rawStatus = pb?.let { PlaybackMath.mapPlaybackState(it.state) }
             ?: previousAppStatus
         val hasMediaAudio = if (
@@ -414,20 +412,13 @@ class MediaBridgeService : NotificationListenerService() {
         } else {
             true
         }
-        val status = PlaybackMath.normalizeStatus(
-            status = rawStatus,
-            hasMetadata = metadata != null,
-            previousStatus = previousAppStatus,
-            hasMediaAudio = hasMediaAudio
-        )
-
         val title = extractTitle(metadata)
         val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
         val seriesTitle = metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
             ?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
 
-        val artSource = if (status == PlaybackStatus.IDLE) {
+        val selectedArtSource = if (rawStatus == PlaybackStatus.IDLE) {
             ArtworkResolver.Source.None
         } else {
             ArtworkResolver.selectSource(
@@ -435,23 +426,50 @@ class MediaBridgeService : NotificationListenerService() {
                 packageName = packageName
             )
         }
+        val hasMetadataArt = selectedArtSource is ArtworkResolver.Source.EmbeddedBitmap ||
+            selectedArtSource is ArtworkResolver.Source.UriSource
+        val hasMetadata = title != null ||
+            artist != null ||
+            seriesTitle != null ||
+            durationMs != null ||
+            hasMetadataArt
+        val supportedActions = pb?.actions ?: 0L
+        val status = PlaybackMath.normalizeStatus(
+            status = rawStatus,
+            hasMetadata = hasMetadata,
+            previousStatus = previousAppStatus,
+            hasMediaAudio = hasMediaAudio,
+            supportedActions = supportedActions
+        )
+        val artSource = if (status == PlaybackStatus.IDLE) {
+            ArtworkResolver.Source.None
+        } else {
+            selectedArtSource
+        }
         val artKey = when (artSource) {
             ArtworkResolver.Source.None -> "none"
             is ArtworkResolver.Source.UriSource -> "uri:${artSource.uri}"
             is ArtworkResolver.Source.AppIcon -> "icon:${artSource.packageName}"
             is ArtworkResolver.Source.EmbeddedBitmap -> "bmp:$metadataVersion"
         }
+        val prev = currentSnapshot.nowPlaying
         val deferBlankMetadata = allowMetadataGrace && PlaybackMath.shouldDeferBlankMetadata(
             status = status,
-            sameApp = packageName == currentSnapshot.appId,
+            sameApp = sameApp,
             incomingTitle = title,
             incomingArtist = artist,
             incomingSeriesTitle = seriesTitle,
             incomingDurationMs = durationMs,
-            hasIncomingArt = artSource != ArtworkResolver.Source.None,
-            previous = currentSnapshot.nowPlaying
+            hasIncomingArt = hasMetadataArt,
+            previous = prev
         )
-        if (deferBlankMetadata) {
+        val deferZeroActions = allowMetadataGrace && PlaybackMath.shouldDeferZeroActions(
+            status = status,
+            sameApp = sameApp,
+            incomingActions = supportedActions,
+            previousActions = prev.supportedActions
+        )
+        if (deferBlankMetadata || deferZeroActions) {
             if (metadataClearJob == null) {
                 metadataClearJob = scope.launch {
                     delay(TRANSIENT_BLANK_METADATA_DELAY_MS)
@@ -478,30 +496,50 @@ class MediaBridgeService : NotificationListenerService() {
             visibilityRecheckJob = null
         }
 
-        val prev = currentSnapshot.nowPlaying
-        val nowPlaying = if (deferBlankMetadata) {
-            prev.copy(
-                durationMs = durationMs ?: prev.durationMs,
-                positionMs = positionMs,
-                positionUpdatedAt = positionUpdatedAt,
-                supportedActions = pb?.actions ?: 0L
+        val effectiveDurationMs = if (deferBlankMetadata) durationMs ?: prev.durationMs else durationMs
+        val sameTrack = sameApp && (deferBlankMetadata || title == prev.title) && effectiveDurationMs == prev.durationMs
+        val elapsedWallMs = lastPositionElapsedMs?.let { SystemClock.elapsedRealtime() - it }
+        val reusePositionAnchor = prev.positionUpdatedAt != null && PlaybackMath.shouldReusePositionAnchor(
+            status = status,
+            previousStatus = previousAppStatus,
+            sameTrack = sameTrack,
+            incomingPositionMs = positionMs,
+            previousPositionMs = prev.positionMs,
+            elapsedWallMs = elapsedWallMs
+        )
+        val publishedPositionMs = if (reusePositionAnchor) prev.positionMs else positionMs
+        val publishedPositionUpdatedAt = when {
+            reusePositionAnchor -> prev.positionUpdatedAt
+            positionMs != null -> Instant.now().toString()
+            else -> null
+        }
+        val publishedActions = if (deferZeroActions) prev.supportedActions else supportedActions
+
+        val nowPlaying = when {
+            status == PlaybackStatus.IDLE -> NowPlaying()
+            deferBlankMetadata -> prev.copy(
+                durationMs = effectiveDurationMs,
+                positionMs = publishedPositionMs,
+                positionUpdatedAt = publishedPositionUpdatedAt,
+                supportedActions = publishedActions
             )
-        } else {
-            val preservedArtHash = when {
-                artSource == ArtworkResolver.Source.None -> null
-                packageName == currentSnapshot.appId -> prev.artHash
-                else -> null
+            else -> {
+                val preservedArtHash = when {
+                    artSource == ArtworkResolver.Source.None -> null
+                    sameApp -> prev.artHash
+                    else -> null
+                }
+                NowPlaying(
+                    title = title,
+                    artist = artist,
+                    seriesTitle = seriesTitle,
+                    durationMs = durationMs,
+                    positionMs = publishedPositionMs,
+                    positionUpdatedAt = publishedPositionUpdatedAt,
+                    supportedActions = publishedActions,
+                    artHash = preservedArtHash
+                )
             }
-            NowPlaying(
-                title = title,
-                artist = artist,
-                seriesTitle = seriesTitle,
-                durationMs = durationMs,
-                positionMs = positionMs,
-                positionUpdatedAt = positionUpdatedAt,
-                supportedActions = pb?.actions ?: 0L,
-                artHash = preservedArtHash
-            )
         }
 
         val snapshot = BridgeSnapshot(
@@ -525,6 +563,9 @@ class MediaBridgeService : NotificationListenerService() {
             } else {
                 artworkJob = scope.launch {
                     val resolved = ArtworkResolver.resolve(this@MediaBridgeService, artSource)
+                    if (currentSnapshot.state == PlaybackStatus.IDLE || lastArtworkKey != artKey) {
+                        return@launch
+                    }
                     currentArtwork = resolved
                     val updated = currentSnapshot.copy(
                         nowPlaying = currentSnapshot.nowPlaying.copy(artHash = resolved.hash)
@@ -537,6 +578,12 @@ class MediaBridgeService : NotificationListenerService() {
 
     private fun publishSnapshot(snapshot: BridgeSnapshot) {
         if (snapshot == currentSnapshot) return
+        val nextUpdatedAt = snapshot.nowPlaying.positionUpdatedAt
+        if (nextUpdatedAt == null) {
+            lastPositionElapsedMs = null
+        } else if (nextUpdatedAt != currentSnapshot.nowPlaying.positionUpdatedAt) {
+            lastPositionElapsedMs = SystemClock.elapsedRealtime()
+        }
         currentSnapshot = snapshot
         server?.broadcastState(snapshot)
     }

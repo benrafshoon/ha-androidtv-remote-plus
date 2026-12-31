@@ -1,6 +1,7 @@
 package io.github.benrafshoon.androidtvremoteplus
 
 import org.json.JSONObject
+import kotlin.math.abs
 
 enum class PlaybackStatus(val wireName: String) {
     IDLE("idle"),
@@ -85,6 +86,7 @@ data class UsageVisibility(
 object PlaybackMath {
     private const val STATE_PAUSED = 2
     private const val STATE_PLAYING = 3
+    private const val POSITION_DRIFT_THRESHOLD_MS = 2_000L
     private const val EVENT_ACTIVITY_RESUMED = 1
     private const val EVENT_ACTIVITY_PAUSED = 2
     private const val EVENT_ACTIVITY_STOPPED = 23
@@ -123,17 +125,20 @@ object PlaybackMath {
     }
 
     /**
-     * Treats a paused session with no MediaMetadata (such as Apple TV's home screen
-     * before or after a hero preview) as IDLE, and holds IDLE -> PLAYING until media audio
-     * is active so ghost STATE_PLAYING sessions without audio cannot enter PLAYING.
+     * Treats a paused session with no populated MediaMetadata (such as Apple TV's home screen
+     * or a player teardown) as IDLE, treats PLAYING with empty metadata and no supported actions
+     * (Media3/ExoPlayer teardown before STATE_STOPPED) as IDLE, and holds IDLE -> PLAYING until
+     * media audio is active so ghost STATE_PLAYING sessions without audio cannot enter PLAYING.
      */
     fun normalizeStatus(
         status: PlaybackStatus,
         hasMetadata: Boolean,
         previousStatus: PlaybackStatus,
-        hasMediaAudio: Boolean
+        hasMediaAudio: Boolean,
+        supportedActions: Long
     ): PlaybackStatus = when {
         status == PlaybackStatus.PAUSED && !hasMetadata -> PlaybackStatus.IDLE
+        status == PlaybackStatus.PLAYING && !hasMetadata && supportedActions == 0L -> PlaybackStatus.IDLE
         status == PlaybackStatus.PLAYING && previousStatus == PlaybackStatus.IDLE && !hasMediaAudio ->
             PlaybackStatus.IDLE
         else -> status
@@ -173,6 +178,33 @@ object PlaybackMath {
 
         return bestPausedIndex ?: 0
     }
+
+    fun shouldReusePositionAnchor(
+        status: PlaybackStatus,
+        previousStatus: PlaybackStatus,
+        sameTrack: Boolean,
+        incomingPositionMs: Long?,
+        previousPositionMs: Long?,
+        elapsedWallMs: Long?
+    ): Boolean {
+        if (!sameTrack || status != previousStatus || incomingPositionMs == null || previousPositionMs == null) {
+            return false
+        }
+        return when (status) {
+            PlaybackStatus.PAUSED -> incomingPositionMs == previousPositionMs
+            PlaybackStatus.PLAYING -> elapsedWallMs != null &&
+                elapsedWallMs >= 0L &&
+                abs(incomingPositionMs - (previousPositionMs + elapsedWallMs)) <= POSITION_DRIFT_THRESHOLD_MS
+            PlaybackStatus.IDLE -> false
+        }
+    }
+
+    fun shouldDeferZeroActions(
+        status: PlaybackStatus,
+        sameApp: Boolean,
+        incomingActions: Long,
+        previousActions: Long
+    ): Boolean = status != PlaybackStatus.IDLE && sameApp && incomingActions == 0L && previousActions != 0L
 
     fun shouldDeferBlankMetadata(
         status: PlaybackStatus,

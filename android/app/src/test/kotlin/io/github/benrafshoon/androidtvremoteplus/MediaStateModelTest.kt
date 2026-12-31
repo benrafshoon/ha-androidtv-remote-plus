@@ -219,14 +219,15 @@ class MediaStateModelTest {
     }
 
     @Test
-    fun normalizeStatusHandlesEmptyPausedAndIdleToPlayingAudioGate() {
+    fun normalizeStatusHandlesEmptyPausedTeardownAndIdleToPlayingAudioGate() {
         assertEquals(
             PlaybackStatus.IDLE,
             PlaybackMath.normalizeStatus(
                 PlaybackStatus.PAUSED,
                 hasMetadata = false,
                 previousStatus = PlaybackStatus.PLAYING,
-                hasMediaAudio = false
+                hasMediaAudio = false,
+                supportedActions = 895L
             )
         )
         assertEquals(
@@ -235,7 +236,30 @@ class MediaStateModelTest {
                 PlaybackStatus.PAUSED,
                 hasMetadata = true,
                 previousStatus = PlaybackStatus.PLAYING,
-                hasMediaAudio = false
+                hasMediaAudio = false,
+                supportedActions = 895L
+            )
+        )
+        // PLAYING with empty metadata and no supported actions (ExoPlayer/Media3 teardown) -> IDLE
+        assertEquals(
+            PlaybackStatus.IDLE,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = false,
+                previousStatus = PlaybackStatus.PLAYING,
+                hasMediaAudio = true,
+                supportedActions = 0L
+            )
+        )
+        // PLAYING with metadata still present stays PLAYING even if actions briefly drop to 0
+        assertEquals(
+            PlaybackStatus.PLAYING,
+            PlaybackMath.normalizeStatus(
+                PlaybackStatus.PLAYING,
+                hasMetadata = true,
+                previousStatus = PlaybackStatus.PLAYING,
+                hasMediaAudio = true,
+                supportedActions = 0L
             )
         )
         // IDLE -> PLAYING without active media audio stays IDLE (ghost STATE_PLAYING)
@@ -245,17 +269,19 @@ class MediaStateModelTest {
                 PlaybackStatus.PLAYING,
                 hasMetadata = true,
                 previousStatus = PlaybackStatus.IDLE,
-                hasMediaAudio = false
+                hasMediaAudio = false,
+                supportedActions = 895L
             )
         )
-        // IDLE -> PLAYING with active media audio promotes to PLAYING
+        // IDLE -> PLAYING with active media audio and actions promotes to PLAYING
         assertEquals(
             PlaybackStatus.PLAYING,
             PlaybackMath.normalizeStatus(
                 PlaybackStatus.PLAYING,
                 hasMetadata = false,
                 previousStatus = PlaybackStatus.IDLE,
-                hasMediaAudio = true
+                hasMediaAudio = true,
+                supportedActions = 895L
             )
         )
         // Already PLAYING or PAUSED -> PLAYING does not drop to IDLE on seek/buffer audio gaps
@@ -265,7 +291,8 @@ class MediaStateModelTest {
                 PlaybackStatus.PLAYING,
                 hasMetadata = true,
                 previousStatus = PlaybackStatus.PLAYING,
-                hasMediaAudio = false
+                hasMediaAudio = false,
+                supportedActions = 895L
             )
         )
         assertEquals(
@@ -274,7 +301,143 @@ class MediaStateModelTest {
                 PlaybackStatus.PLAYING,
                 hasMetadata = true,
                 previousStatus = PlaybackStatus.PAUSED,
-                hasMediaAudio = false
+                hasMediaAudio = false,
+                supportedActions = 895L
+            )
+        )
+    }
+
+    @Test
+    fun shouldReusePositionAnchorFiltersSteadyTicksAndPublishesDriftsAndTransitions() {
+        // Steady 1x 500ms tick within 2s drift -> reuse anchor
+        assertEquals(
+            true,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PLAYING,
+                previousStatus = PlaybackStatus.PLAYING,
+                sameTrack = true,
+                incomingPositionMs = 10_520L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 500L
+            )
+        )
+        // Real seek/jump (> 2s drift) -> publish new anchor
+        assertEquals(
+            false,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PLAYING,
+                previousStatus = PlaybackStatus.PLAYING,
+                sameTrack = true,
+                incomingPositionMs = 20_500L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 500L
+            )
+        )
+        // Stall (> 2s behind predicted position) -> publish new anchor
+        assertEquals(
+            false,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PLAYING,
+                previousStatus = PlaybackStatus.PLAYING,
+                sameTrack = true,
+                incomingPositionMs = 10_000L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 2_500L
+            )
+        )
+        // Unchanged paused position -> reuse anchor; seek while paused -> publish
+        assertEquals(
+            true,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PAUSED,
+                previousStatus = PlaybackStatus.PAUSED,
+                sameTrack = true,
+                incomingPositionMs = 10_000L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 5_000L
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PAUSED,
+                previousStatus = PlaybackStatus.PAUSED,
+                sameTrack = true,
+                incomingPositionMs = 15_000L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 5_000L
+            )
+        )
+        // State transition (PAUSED -> PLAYING) or different track -> publish
+        assertEquals(
+            false,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PLAYING,
+                previousStatus = PlaybackStatus.PAUSED,
+                sameTrack = true,
+                incomingPositionMs = 10_000L,
+                previousPositionMs = 10_000L,
+                elapsedWallMs = 0L
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldReusePositionAnchor(
+                status = PlaybackStatus.PLAYING,
+                previousStatus = PlaybackStatus.PLAYING,
+                sameTrack = false,
+                incomingPositionMs = 500L,
+                previousPositionMs = 0L,
+                elapsedWallMs = 500L
+            )
+        )
+    }
+
+    @Test
+    fun shouldDeferZeroActionsOnlyForSameAppActiveDropToZero() {
+        assertEquals(
+            true,
+            PlaybackMath.shouldDeferZeroActions(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingActions = 0L,
+                previousActions = 895L
+            )
+        )
+        assertEquals(
+            true,
+            PlaybackMath.shouldDeferZeroActions(
+                status = PlaybackStatus.PAUSED,
+                sameApp = true,
+                incomingActions = 0L,
+                previousActions = 895L
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferZeroActions(
+                status = PlaybackStatus.IDLE,
+                sameApp = true,
+                incomingActions = 0L,
+                previousActions = 895L
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferZeroActions(
+                status = PlaybackStatus.PLAYING,
+                sameApp = true,
+                incomingActions = 1L,
+                previousActions = 895L
+            )
+        )
+        assertEquals(
+            false,
+            PlaybackMath.shouldDeferZeroActions(
+                status = PlaybackStatus.PLAYING,
+                sameApp = false,
+                incomingActions = 0L,
+                previousActions = 895L
             )
         )
     }
