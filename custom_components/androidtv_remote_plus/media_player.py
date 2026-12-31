@@ -149,14 +149,6 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
         return self._np.get("series_title")
 
     @property
-    def media_season(self) -> str | None:
-        return self._np.get("season")
-
-    @property
-    def media_episode(self) -> str | None:
-        return self._np.get("episode")
-
-    @property
     def media_duration(self) -> int | None:
         dur_ms = self._np.get("duration_ms")
         return int(dur_ms // 1000) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else None
@@ -184,13 +176,6 @@ class AndroidTVRemotePlusMediaPlayer(BridgeEntityMixin, MediaPlayerEntity):
     @property
     def media_image_hash(self) -> str | None:
         return self._np.get("art_hash")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        if self._coordinator.is_paired_power_off or self._is_stale_background_session:
-            return {}
-        up_next = self._client.state.get("up_next")
-        return {"up_next": up_next} if up_next else {}
 
     async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
         art_hash = self.media_image_hash

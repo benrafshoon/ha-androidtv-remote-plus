@@ -89,7 +89,6 @@ object ArtworkResolver {
 
     fun selectSource(
         metadata: MediaMetadata?,
-        watchNextPosterUri: String?,
         packageName: String
     ): Source {
         if (metadata != null && hasDescriptiveMetadata(metadata::getString)) {
@@ -105,9 +104,6 @@ object ArtworkResolver {
                     return Source.UriSource(uri, packageName)
                 }
             }
-        }
-        if (!watchNextPosterUri.isNullOrEmpty()) {
-            return Source.UriSource(watchNextPosterUri, packageName)
         }
         return if (packageName.isNotEmpty()) Source.AppIcon(packageName) else Source.None
     }

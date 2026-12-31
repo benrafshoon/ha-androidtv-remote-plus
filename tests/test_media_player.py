@@ -104,8 +104,6 @@ def test_metadata_timing_volume_seek_and_screensaver_detection():
             "now_playing": {
                 "title": "Fez Dates Donna",
                 "series_title": "That '70s Show",
-                "season": "2",
-                "episode": "17",
                 "duration_ms": 1_338_000,
                 "position_ms": 701_806,
                 "position_updated_at": "2026-12-25T10:00:00Z",
@@ -748,7 +746,6 @@ def test_stale_background_paused_session_suppressed_by_foreground_activity():
                 "art_hash": "tubiart",
             },
             "volume": {"level": 0.15, "muted": False},
-            "up_next": [{"title": "Next Movie"}],
         },
         apps=apps,
     )
@@ -772,7 +769,6 @@ def test_stale_background_paused_session_suppressed_by_foreground_activity():
     assert mp.media_duration is None
     assert mp.media_position is None
     assert mp.media_image_hash is None
-    assert mp.extra_state_attributes == {}
     assert MediaPlayerEntityFeature.SEEK not in mp.supported_features
     assert mp.volume_level == 0.15
 
@@ -811,7 +807,6 @@ def test_stale_background_paused_session_suppressed_by_foreground_activity():
     assert mp.app_name == "Tubi"
     assert mp.media_title == "Step Brothers"
     assert mp.media_image_hash == "tubiart"
-    assert mp.extra_state_attributes == {"up_next": [{"title": "Next Movie"}]}
     assert MediaPlayerEntityFeature.SEEK in mp.supported_features
 
     # Native remote unavailable -> do not suppress paused session

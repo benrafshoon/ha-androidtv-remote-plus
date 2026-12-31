@@ -26,8 +26,6 @@ class MediaStateModelTest {
             nowPlaying = NowPlaying(
                 title = "Fez Dates Donna",
                 seriesTitle = "That '70s Show",
-                season = "2",
-                episode = "17",
                 durationMs = 1_338_000L,
                 positionMs = 700_000L,
                 positionUpdatedAt = "2026-12-25T10:00:00Z",

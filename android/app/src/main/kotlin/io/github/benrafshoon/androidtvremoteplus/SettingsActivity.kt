@@ -3,7 +3,6 @@ package io.github.benrafshoon.androidtvremoteplus
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -46,12 +45,6 @@ class SettingsActivity : Activity() {
                 startSafe(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             }
         }
-        val listingsBtn = Button(this).apply {
-            text = "Grant Watch Next Permission (READ_TV_LISTINGS)"
-            setOnClickListener {
-                requestPermissions(arrayOf(MediaBridgeService.PERMISSION_READ_TV_LISTINGS), 101)
-            }
-        }
         val overlayBtn = Button(this).apply {
             text = "Open Display Over Other Apps (Screensaver Launch)"
             setOnClickListener {
@@ -74,7 +67,6 @@ class SettingsActivity : Activity() {
         container.addView(statusText)
         container.addView(resetBtn)
         container.addView(notifBtn)
-        container.addView(listingsBtn)
         container.addView(overlayBtn)
         container.addView(usageBtn)
 
@@ -83,25 +75,12 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        MediaBridgeService.activeInstance?.ensureWatchNextObserver()
-        renderStatus()
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         renderStatus()
     }
 
     private fun renderStatus() {
         val svc = MediaBridgeService.activeInstance
         val notifGranted = isNotificationListenerEnabled()
-        val listingsGranted =
-            checkSelfPermission(MediaBridgeService.PERMISSION_READ_TV_LISTINGS) ==
-                PackageManager.PERMISSION_GRANTED
         val overlayGranted = Settings.canDrawOverlays(this)
         val usageGranted = MediaBridgeService.hasUsageStatsPermission(this)
 
@@ -117,7 +96,6 @@ class SettingsActivity : Activity() {
             }
             appendLine()
             appendLine("Notification access: ${if (notifGranted) "Granted" else "Missing"}")
-            appendLine("Watch Next (READ_TV_LISTINGS): ${if (listingsGranted) "Granted" else "Missing"}")
             appendLine("Display over apps (SYSTEM_ALERT_WINDOW): ${if (overlayGranted) "Granted" else "Missing"}")
             appendLine("Usage access (PACKAGE_USAGE_STATS): ${if (usageGranted) "Granted" else "Missing"}")
             appendLine("Version: ${BuildConfig.VERSION_NAME}")

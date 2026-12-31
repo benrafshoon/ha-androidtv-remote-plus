@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -59,9 +58,6 @@ class MediaBridgeService : NotificationListenerService() {
     private var volumeJob: Job? = null
     private var lastArtworkKey: String? = null
     private var metadataVersion: Long = 0L
-    private var cachedWatchNextPackage: String? = null
-    private var cachedWatchNextRows: List<WatchNextResolver.Row> = emptyList()
-    private var watchNextRegistered: Boolean = false
     private var isDreaming: Boolean = false
 
     @Volatile
@@ -102,13 +98,6 @@ class MediaBridgeService : NotificationListenerService() {
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) = scheduleAppsBroadcast()
-    }
-
-    private val watchNextObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) {
-            cachedWatchNextPackage = null
-            refreshState()
-        }
     }
 
     private val audioPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
@@ -159,7 +148,6 @@ class MediaBridgeService : NotificationListenerService() {
         }
         registerExportedReceiver(packageReceiver, packageFilter)
 
-        registerWatchNextObservers()
         audioManager.registerAudioPlaybackCallback(
             audioPlaybackCallback,
             Handler(Looper.getMainLooper())
@@ -215,10 +203,6 @@ class MediaBridgeService : NotificationListenerService() {
         } catch (_: Exception) {
         }
         try {
-            contentResolver.unregisterContentObserver(watchNextObserver)
-        } catch (_: Exception) {
-        }
-        try {
             audioManager.unregisterAudioPlaybackCallback(audioPlaybackCallback)
         } catch (_: Exception) {
         }
@@ -241,36 +225,12 @@ class MediaBridgeService : NotificationListenerService() {
         config.resetPairing()
     }
 
-    fun ensureWatchNextObserver() {
-        if (registerWatchNextObservers()) {
-            cachedWatchNextPackage = null
-            refreshState()
-        }
-    }
-
     private fun registerExportedReceiver(receiver: BroadcastReceiver, filter: IntentFilter) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
         } else {
             registerReceiver(receiver, filter)
         }
-    }
-
-    private fun registerWatchNextObservers(): Boolean {
-        if (watchNextRegistered) return false
-        if (checkSelfPermission(PERMISSION_READ_TV_LISTINGS) != PackageManager.PERMISSION_GRANTED) {
-            return false
-        }
-        var registered = false
-        for (uri in listOf(WatchNextResolver.WATCH_NEXT_URI, WatchNextResolver.PREVIEW_URI)) {
-            try {
-                contentResolver.registerContentObserver(uri, true, watchNextObserver)
-                registered = true
-            } catch (_: Exception) {
-            }
-        }
-        watchNextRegistered = registered
-        return registered
     }
 
     private fun scheduleAppsBroadcast() {
@@ -423,8 +383,6 @@ class MediaBridgeService : NotificationListenerService() {
             metadataClearJob = null
             visibilityRecheckJob?.cancel()
             visibilityRecheckJob = null
-            cachedWatchNextPackage = null
-            cachedWatchNextRows = emptyList()
             currentArtwork = ResolvedArtwork()
             publishSnapshot(
                 BridgeSnapshot(
@@ -463,47 +421,17 @@ class MediaBridgeService : NotificationListenerService() {
             hasMediaAudio = hasMediaAudio
         )
 
-        val rawTitle = extractTitle(metadata)
-        val artist = extractArtist(metadata)
+        val title = extractTitle(metadata)
+        val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
-
-        val watchNextRows = if (packageName == cachedWatchNextPackage) {
-            cachedWatchNextRows
-        } else {
-            WatchNextResolver.queryForPackage(contentResolver, packageName).also {
-                cachedWatchNextPackage = packageName
-                cachedWatchNextRows = it
-            }
-        }
-        val matchedRow = WatchNextResolver.matchRow(watchNextRows, rawTitle, durationMs)
-
-        val title = rawTitle ?: matchedRow?.episodeTitle ?: matchedRow?.title
         val seriesTitle = metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
             ?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
-            ?: matchedRow?.title?.takeIf {
-                !it.equals(title, ignoreCase = true) &&
-                    !title.orEmpty().contains(it, ignoreCase = true)
-            }
-
-        val upNext = watchNextRows
-            .filter { it !== matchedRow }
-            .take(5)
-            .map {
-                UpNextItem(
-                    title = it.title,
-                    episodeTitle = it.episodeTitle,
-                    season = it.season,
-                    episode = it.episode,
-                    intentUri = it.intentUri
-                )
-            }
 
         val artSource = if (status == PlaybackStatus.IDLE) {
             ArtworkResolver.Source.None
         } else {
             ArtworkResolver.selectSource(
                 metadata = metadata,
-                watchNextPosterUri = matchedRow?.posterUri,
                 packageName = packageName
             )
         }
@@ -552,17 +480,11 @@ class MediaBridgeService : NotificationListenerService() {
 
         val prev = currentSnapshot.nowPlaying
         val nowPlaying = if (deferBlankMetadata) {
-            NowPlaying(
-                title = prev.title,
-                artist = prev.artist,
-                seriesTitle = prev.seriesTitle,
-                season = prev.season,
-                episode = prev.episode,
+            prev.copy(
                 durationMs = durationMs ?: prev.durationMs,
                 positionMs = positionMs,
                 positionUpdatedAt = positionUpdatedAt,
-                supportedActions = pb?.actions ?: 0L,
-                artHash = prev.artHash
+                supportedActions = pb?.actions ?: 0L
             )
         } else {
             val preservedArtHash = when {
@@ -574,8 +496,6 @@ class MediaBridgeService : NotificationListenerService() {
                 title = title,
                 artist = artist,
                 seriesTitle = seriesTitle,
-                season = matchedRow?.season,
-                episode = matchedRow?.episode,
                 durationMs = durationMs,
                 positionMs = positionMs,
                 positionUpdatedAt = positionUpdatedAt,
@@ -592,8 +512,7 @@ class MediaBridgeService : NotificationListenerService() {
             hasNotification = hasActiveMediaNotification(controller.sessionToken),
             appVisible = visibility?.visible,
             nowPlaying = nowPlaying,
-            volume = volume,
-            upNext = upNext
+            volume = volume
         )
         publishSnapshot(snapshot)
 
@@ -816,9 +735,6 @@ class MediaBridgeService : NotificationListenerService() {
             ?: metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
     }
 
-    private fun extractArtist(metadata: MediaMetadata?): String? =
-        metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
-
     data class ServiceStatus(
         val port: Int,
         val fingerprint: String,
@@ -836,7 +752,6 @@ class MediaBridgeService : NotificationListenerService() {
         private const val VISIBILITY_STOP_RECHECK_DELAY_MS = 2_500L
         private const val TRANSIENT_BLANK_METADATA_DELAY_MS = 100L
         private const val APPS_BROADCAST_DEBOUNCE_MS = 500L
-        internal const val PERMISSION_READ_TV_LISTINGS = "android.permission.READ_TV_LISTINGS"
 
         // Inter-step pacing delay for open-loop HDMI-ARC CEC adjustStreamVolume() sweeps.
         // Sits just above AOSP HdmiConfig.IRT_MS (300 ms); benchmarked 50-400 ms on Hisense
